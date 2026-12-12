@@ -9,9 +9,10 @@ import (
 // findings/biogo-sam-float-format.md: biogo's sam package writes the
 // shortest round-trip digits; htslib uses %g (f) and kputd (B:f).
 
-// AppendCG appends d formatted like C's printf("%g", d) as the macOS libc
-// (the oracle's platform) prints it: precision 6, trailing zeros removed,
-// at least two exponent digits, "nan" for every NaN, "inf"/"-inf".
+// AppendCG appends d formatted like C's printf("%g", d) as the platform's libc
+// prints it (macOS libc on darwin, glibc elsewhere; macLibc): precision 6,
+// trailing zeros removed, at least two exponent digits, "inf"/"-inf", and
+// "nan" for every NaN on macOS, "-nan" for a negative one with glibc.
 func AppendCG(dst []byte, d float64) []byte {
 	return appendCGPrec(dst, d, 6)
 }
@@ -19,6 +20,9 @@ func AppendCG(dst []byte, d float64) []byte {
 func appendCGPrec(dst []byte, d float64, p int) []byte {
 	switch {
 	case math.IsNaN(d):
+		if !macLibc && math.Signbit(d) {
+			return append(dst, "-nan"...)
+		}
 		return append(dst, "nan"...)
 	case math.IsInf(d, 1):
 		return append(dst, "inf"...)
@@ -49,13 +53,14 @@ func appendCGPrec(dst []byte, d float64, p int) []byte {
 	}
 	// %e style: strip zeros in the mantissa, except that macOS libc keeps
 	// them when the value was an exact tie rounded down to even
-	// (printf("%g", 1000005.0) gives "1.00000e+06", glibc "1e+06").
+	// (printf("%g", 1000005.0) gives "1.00000e+06", glibc "1e+06"); glibc
+	// always strips them.
 	i := 0
 	for i < len(e) && e[i] != 'e' {
 		i++
 	}
 	m := e[:i:i]
-	if !tieRoundedDown(d, p) {
+	if !macLibc || !tieRoundedDown(d, p) {
 		m = trimFracZeros(m)
 	}
 	dst = append(dst, m...)

@@ -20,8 +20,11 @@ Limits for now:
 - Input is BAM only (no SAM or CRAM input), and indexes are BAI only (no CSI).
 - Reading is 2.5–3.9x slower than samtools, because pure-Go inflate is slower than libdeflate. Sort and merge take
   1.04–1.3x samtools' time (`STATUS.md` in hts-conformance).
-- Floats are printed the way macOS libc's `%g` prints them (`internal/hts/cfmt.go`). On exact ties this differs from
-  samtools built with glibc on Linux.
+- Floats are printed the way the platform's libc prints `%g` (`internal/hts/cfmt.go`): macOS libc on macOS, glibc
+  elsewhere. They differ on exact ties and on negative NaN, and so does samtools between the two.
+- `=~` in `-e` reads patterns the way macOS `regcomp` does on every platform (`internal/expr/ere.go`). On Linux,
+  samtools uses glibc's `regcomp`, which reads some patterns differently (GNU escapes such as `\w`, empty
+  alternatives); `go test -run TestEREAgainstLibc -v ./internal/expr` lists the differences on the platform it runs on.
 
 ## Build
 
@@ -33,6 +36,12 @@ The only dependency is [klauspost/compress](https://github.com/klauspost/compres
 [bíogo/hts](https://github.com/biogo/hts). Its BGZF reader became the bottleneck, and most of what it formatted differed
 from htslib, so BGZF, records, headers and indexes are now ported from htslib directly. `=~` in `-e` uses an engine
 written for the port that follows macOS `regcomp` (`internal/expr/ere.go`).
+
+## CI
+
+`.github/workflows/ci.yml`: build, vet and test on Linux and macOS (the tests compare `%g` and `regcomp` with the
+platform's own libc through cgo), then the conformance harness against samtools 1.25 on macOS (required) and Linux
+(reported, allowed to fail). Pushes leave out the 1M-read BAM; the weekly run and a manual run (`full`) include it.
 
 ## Conformance
 
