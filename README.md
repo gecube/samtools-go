@@ -22,9 +22,8 @@ Limits for now:
   1.04–1.3x samtools' time (`STATUS.md` in hts-conformance).
 - Floats are printed the way the platform's libc prints `%g` (`internal/hts/cfmt.go`): macOS libc on macOS, glibc
   elsewhere. They differ on exact ties and on negative NaN, and so does samtools between the two.
-- `=~` in `-e` reads patterns the way macOS `regcomp` does on every platform (`internal/expr/ere.go`). On Linux,
-  samtools uses glibc's `regcomp`, which reads some patterns differently (GNU escapes such as `\w`, empty
-  alternatives); `go test -run TestEREAgainstLibc -v ./internal/expr` lists the differences on the platform it runs on.
+- `=~` in `-e` reads patterns the way the platform's `regcomp` does (`internal/expr/ere.go`): macOS libc's dialect on
+  macOS, glibc's elsewhere (GNU escapes such as `\w` and `\b`, backreferences, empty alternatives).
 
 ## Build
 
@@ -35,7 +34,7 @@ go build -o bin/samtools ./cmd/samtools    # Go 1.27
 The only dependency is [klauspost/compress](https://github.com/klauspost/compress). The port started on
 [bíogo/hts](https://github.com/biogo/hts). Its BGZF reader became the bottleneck, and most of what it formatted differed
 from htslib, so BGZF, records, headers and indexes are now ported from htslib directly. `=~` in `-e` uses an engine
-written for the port that follows macOS `regcomp` (`internal/expr/ere.go`).
+written for the port that follows the platform's `regcomp` (`internal/expr/ere.go`).
 
 ## CI
 

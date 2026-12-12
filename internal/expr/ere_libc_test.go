@@ -20,14 +20,12 @@ import (
 var ereTokens = []string{
 	"a", "b", "c", "-", "_", " ", ".", "\xe9", "*", "+", "?", "{", "}", "{1}", "{1,2}", "{,2}", "{2,}", "{0}", ",",
 	"1", "(", ")", "()", "|", "^", "$", "\\", "\\w", "\\W", "\\s", "\\S", "\\b", "\\B", "\\<", "\\>", "\\`", "\\'",
-	"\\d", "\\1", "\\.", "\\{", "\\n", "[", "]", "[abc]", "[^a]", "[]a]", "[a-c]", "[c-a]", "[a-]", "[[:alpha:]]",
+	"\\d", "\\1", "\\2", "\\.", "\\{", "\\n", "(a)", "(a|b)", "{}", "{a}", "{,}", "[", "]", "[abc]", "[^a]", "[]a]", "[a-c]", "[c-a]", "[a-]", "[[:alpha:]]",
 	"[[:digit:]]", "[[:space:]]", "[[:foo:]]", "[[.a.]]", "[[.hyphen.]]", "[[=a=]]", "[\\]", "[\\w]", "a{256}",
 }
 
-// The engine against this platform's regcomp/regexec. On macOS (the oracle's
-// platform, the engine's dialect) every pair must agree. Elsewhere samtools
-// uses glibc, whose dialect differs; there the differences are listed by kind
-// and the test is skipped (ere.go documents them).
+// The engine against this platform's regcomp/regexec, in the dialect it uses
+// here (macOS libc on darwin, glibc elsewhere): every pair must agree.
 func TestEREAgainstLibc(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	subjects := "abc -_1.\xe9{}*"
@@ -76,10 +74,5 @@ func TestEREAgainstLibc(t *testing.T) {
 		ex = append(ex, v)
 	}
 	sort.Strings(ex)
-	report := fmt.Sprintf("%d of %d pairs differ from %s's regcomp: %v\n  %s", bad, n, runtime.GOOS, kinds, strings.Join(ex, "\n  "))
-	if runtime.GOOS == "darwin" {
-		t.Error(report)
-		return
-	}
-	t.Skip(report)
+	t.Errorf("%d of %d pairs differ from %s's regcomp: %v\n  %s", bad, n, runtime.GOOS, kinds, strings.Join(ex, "\n  "))
 }

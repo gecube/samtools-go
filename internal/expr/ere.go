@@ -4,10 +4,12 @@ import (
 	"errors"
 )
 
-// POSIX extended regular expressions as macOS libc's regcomp(REG_EXTENDED |
-// REG_NOSUB) reads them (the oracle's platform; hts_expr.c's =~ and !~),
-// matched byte by byte in the C locale. Go's regexp is not used: its syntax
-// and semantics differ from the BSD engine in ways that change results:
+// POSIX extended regular expressions as the platform's regcomp(REG_EXTENDED |
+// REG_NOSUB) reads them (hts_expr.c's =~ and !~), matched byte by byte in the
+// C locale: macOS libc on darwin (the oracle's platform), glibc elsewhere
+// (gnuRegex; the GNU differences are listed further down). Go's regexp is not
+// used: its syntax and semantics differ from both in ways that change results.
+// macOS (BSD):
 //
 //   - "\d", "\w", "\1", "\n", "\<" ... are the literal second character
 //     (BSD), not classes, backreferences, escapes or word boundaries;
@@ -30,6 +32,22 @@ import (
 // ("[[:<:]]|$" does not match "-", "$|[[:<:]]" does); here both match.
 // Collating names are Spencer's cname.h table; multi-character collating
 // elements are errors, as in the C locale.
+//
+// glibc (RE_SYNTAX_POSIX_EXTENDED, regcomp.c), where it differs:
+//
+//   - "\w", "\W", "\s", "\S" are classes, "\b", "\B", "\<", "\>", "\`",
+//     "\'" assertions, and "\1".."\9" backreferences to a group closed
+//     before them (otherwise an error); other escapes are the literal byte;
+//   - empty branches are allowed ("a|", "(|a)", "" match the empty string);
+//   - repetitions may follow each other ("a**", "a+?", "a{1}{2}"), but a
+//     '{' with nothing to repeat is an error, and after an atom "{" must
+//     open a valid count: "{,n}" is {0,n}, "{}" and "{x}" are errors;
+//   - counts go up to 32767 (RE_DUP_MAX);
+//   - there are no [[:<:]] / [[:>:]], and collating names are single bytes.
+//
+// A pattern with a backreference is matched by backtracking over the parse
+// tree (any assignment of the groups that matches is a match, as REG_NOSUB
+// only asks whether one exists); others by the NFA.
 
 var (
 	errEmpty    = errors.New("empty (sub)expression")
@@ -43,9 +61,12 @@ var (
 	errECollate = errors.New("invalid collating element")
 	errEEscape  = errors.New("trailing backslash (\\)")
 	errESpace   = errors.New("out of memory")
+	errESubreg  = errors.New("invalid backreference number")
+	errESize    = errors.New("regular expression too big")
 )
 
 const dupMax = 255
+const dupMaxGNU = 0x7fff
 const repInf = -1
 
 type nodeKind int
@@ -56,6 +77,8 @@ const (
 	nAlt
 	nRep
 	nAssert
+	nGroup   // glibc: a capturing group (min holds its number), for backreferences
+	nBackref // glibc: \1..\9 (min holds the group number)
 )
 
 const (
@@ -63,6 +86,8 @@ const (
 	aEOL
 	aBOW
 	aEOW
+	aWordB    // glibc \b
+	aNotWordB // glibc \B
 )
 
 type node struct {
@@ -77,6 +102,12 @@ type ereParser struct {
 	p   []byte
 	i   int
 	err error
+	// glibc dialect: group numbering and the groups closed so far (a
+	// backreference may only name one of those).
+	gnu       bool
+	ngroups   int
+	completed uint32
+	backrefs  bool
 }
 
 func (q *ereParser) more() bool  { return q.i < len(q.p) }
@@ -140,7 +171,7 @@ func (q *ereParser) pERE(stop int) *node {
 				return nil
 			}
 		}
-		if len(cat) == 0 {
+		if len(cat) == 0 && !q.gnu {
 			q.fail(errEmpty)
 			return nil
 		}
@@ -157,6 +188,9 @@ func (q *ereParser) pERE(stop int) *node {
 
 func isRepStart(q *ereParser) bool {
 	c := q.peek()
+	if q.gnu {
+		return c == '*' || c == '+' || c == '?' || c == '{'
+	}
 	return c == '*' || c == '+' || c == '?' || (c == '{' && q.more2() && isDig(q.peek2()))
 }
 
@@ -171,6 +205,8 @@ func (q *ereParser) pEREExp() *node {
 			q.fail(errEParen)
 			return nil
 		}
+		q.ngroups++
+		group := q.ngroups
 		inner := &node{kind: nCat}
 		if !q.see(')') {
 			inner = q.pERE(')')
@@ -183,6 +219,12 @@ func (q *ereParser) pEREExp() *node {
 			return nil
 		}
 		atom = inner
+		if q.gnu {
+			if group < 32 {
+				q.completed |= 1 << group
+			}
+			atom = &node{kind: nGroup, subs: []*node{inner}, min: group}
+		}
 	case '^':
 		atom = &node{kind: nAssert, assert: aBOL}
 		wascaret = true
@@ -211,9 +253,16 @@ func (q *ereParser) pEREExp() *node {
 			q.fail(errEEscape)
 			return nil
 		}
-		atom = lit(q.next())
+		e := q.next()
+		atom = lit(e)
+		if q.gnu {
+			atom, wascaret = q.gnuEscape(e)
+			if q.err != nil {
+				return nil
+			}
+		}
 	case '{':
-		if q.more() && isDig(q.peek()) {
+		if q.gnu || (q.more() && isDig(q.peek())) {
 			q.fail(errBadRpt)
 			return nil
 		}
@@ -222,6 +271,21 @@ func (q *ereParser) pEREExp() *node {
 		atom = lit(c)
 	}
 	if !q.more() || !isRepStart(q) {
+		return atom
+	}
+	if q.gnu {
+		// An assertion takes no repetition: the operator then starts the next
+		// expression, where it has nothing to repeat.
+		if wascaret {
+			q.fail(errBadRpt)
+			return nil
+		}
+		for q.more() && isRepStart(q) {
+			atom = q.gnuRepeat(atom)
+			if q.err != nil {
+				return nil
+			}
+		}
 		return atom
 	}
 	c = q.next()
@@ -290,9 +354,129 @@ func (q *ereParser) pCount() int {
 	return count
 }
 
+// gnuEscape is glibc's reading of "\\e" (peek_token): GNU classes and
+// assertions, backreferences, otherwise the literal byte. The bool is true for
+// an assertion (no repetition may follow).
+func (q *ereParser) gnuEscape(e byte) (*node, bool) {
+	cls := func(fn func(byte) bool, neg bool) *node {
+		var s [256]bool
+		for i := 1; i < 256; i++ {
+			s[i] = fn(byte(i)) != neg
+		}
+		return &node{kind: nSet, set: &s}
+	}
+	switch e {
+	case 'w', 'W':
+		return cls(isWord, e == 'W'), false
+	case 's', 'S':
+		return cls(cclasses["space"], e == 'S'), false
+	case '<':
+		return &node{kind: nAssert, assert: aBOW}, true
+	case '>':
+		return &node{kind: nAssert, assert: aEOW}, true
+	case 'b':
+		return &node{kind: nAssert, assert: aWordB}, true
+	case 'B':
+		return &node{kind: nAssert, assert: aNotWordB}, true
+	case '`':
+		return &node{kind: nAssert, assert: aBOL}, true
+	case '\'':
+		return &node{kind: nAssert, assert: aEOL}, true
+	}
+	if e >= '1' && e <= '9' {
+		k := int(e - '0')
+		if q.completed&(1<<k) == 0 {
+			q.fail(errESubreg)
+			return nil, false
+		}
+		q.backrefs = true
+		return &node{kind: nBackref, min: k}, false
+	}
+	return lit(e), false
+}
+
+// gnuRepeat is glibc's parse_dup_op: one of * + ? {n} {n,} {,m} {n,m} {,}
+// applied to atom.
+func (q *ereParser) gnuRepeat(atom *node) *node {
+	c := q.next()
+	lo, hi := 0, repInf
+	switch c {
+	case '+':
+		lo = 1
+	case '?':
+		hi = 1
+	case '{':
+		// fetch_number: bytes up to '}' or ','; anything but digits makes the
+		// count invalid. Running off the end is REG_EBRACE, the rest REG_BADBR.
+		num := func() (int, byte, bool) {
+			n, ok := -1, true
+			for q.more() {
+				d := q.next()
+				if d == '}' || d == ',' {
+					return n, d, ok
+				}
+				if d == '\\' && q.more() {
+					q.next() // one token: never a digit
+					ok = false
+					continue
+				}
+				if !isDig(d) || !ok {
+					ok = false
+					continue
+				}
+				if n < 0 {
+					n = 0
+				}
+				n = min(dupMaxGNU+1, n*10+int(d-'0'))
+			}
+			return 0, 0, false
+		}
+		start, end, ok := num()
+		if end == 0 {
+			q.fail(errEBrace)
+			return nil
+		}
+		if !ok || (start < 0 && end != ',') {
+			q.fail(errBadBr)
+			return nil
+		}
+		if start < 0 {
+			start = 0
+		}
+		lo, hi = start, start
+		if end == ',' {
+			n2, end2, ok2 := num()
+			if end2 == 0 {
+				q.fail(errEBrace)
+				return nil
+			}
+			if !ok2 || end2 != '}' {
+				q.fail(errBadBr)
+				return nil
+			}
+			hi = n2
+			if n2 < 0 {
+				hi = repInf
+			}
+		}
+		if hi != repInf && lo > hi {
+			q.fail(errBadBr)
+			return nil
+		}
+		if max(lo, hi) > dupMaxGNU {
+			q.fail(errESize)
+			return nil
+		}
+	}
+	return &node{kind: nRep, subs: []*node{atom}, min: lo, max: hi}
+}
+
 // pBracket is p_bracket ('[' already eaten).
 func (q *ereParser) pBracket() *node {
 	rest := q.p[q.i:]
+	if q.gnu {
+		rest = nil // no word-boundary kludges in glibc
+	}
 	if len(rest) >= 6 && string(rest[:6]) == "[:<:]]" {
 		q.i += 6
 		return &node{kind: nAssert, assert: aBOW}
@@ -468,7 +652,7 @@ func (q *ereParser) pBCollElem(endc byte) byte {
 		return 0
 	}
 	name := string(q.p[st:q.i])
-	if c, ok := cnames[name]; ok {
+	if c, ok := cnames[name]; ok && !q.gnu {
 		return c
 	}
 	if len(name) == 1 {
@@ -535,10 +719,12 @@ type state struct {
 	outs   []int
 }
 
-// ERE is a compiled regular expression.
+// ERE is a compiled regular expression: an NFA, or the parse tree when the
+// pattern has a backreference (glibc).
 type ERE struct {
 	states []state
 	start  int
+	tree   *node
 }
 
 const maxStates = 1 << 21
@@ -567,6 +753,8 @@ func (b *nfaBuilder) compile(n *node, next int) int {
 		return b.add(state{kind: sSet, set: n.set, outs: []int{next}})
 	case nAssert:
 		return b.add(state{kind: sAssert, assert: n.assert, outs: []int{next}})
+	case nGroup:
+		return b.compile(n.subs[0], next)
 	case nCat:
 		s := next
 		for i := len(n.subs) - 1; i >= 0; i-- {
@@ -604,12 +792,18 @@ func (b *nfaBuilder) compile(n *node, next int) int {
 	return next
 }
 
-// CompileERE is regcomp(REG_EXTENDED | REG_NOSUB) on macOS.
-func CompileERE(pat []byte) (*ERE, error) {
-	q := &ereParser{p: pat}
+// CompileERE is regcomp(REG_EXTENDED | REG_NOSUB) as the platform's libc
+// reads the pattern (gnuRegex).
+func CompileERE(pat []byte) (*ERE, error) { return compileERE(pat, gnuRegex) }
+
+func compileERE(pat []byte, gnu bool) (*ERE, error) {
+	q := &ereParser{p: pat, gnu: gnu}
 	n := q.pERE(-1)
 	if q.err != nil {
 		return nil, q.err
+	}
+	if q.backrefs {
+		return &ERE{tree: n}, nil
 	}
 	b := &nfaBuilder{}
 	match := b.add(state{kind: sMatch})
@@ -624,7 +818,12 @@ func isWord(c byte) bool { return isAlphaC(c) || isDig(c) || c == '_' }
 
 // Match is regexec(..., 0, NULL, 0) == 0 on the C string s: is there a
 // match anywhere.
-func (r *ERE) Match(s []byte) bool { return r.run(s) }
+func (r *ERE) Match(s []byte) bool {
+	if r.tree != nil {
+		return backtrack(r.tree, s)
+	}
+	return r.run(s)
+}
 
 func assertOK(a int, s []byte, pos int) bool {
 	switch a {
@@ -636,6 +835,85 @@ func assertOK(a int, s []byte, pos int) bool {
 		return (pos == 0 || !isWord(s[pos-1])) && pos < len(s) && isWord(s[pos])
 	case aEOW:
 		return pos > 0 && isWord(s[pos-1]) && (pos == len(s) || !isWord(s[pos]))
+	case aWordB, aNotWordB:
+		prev := pos > 0 && isWord(s[pos-1])
+		next := pos < len(s) && isWord(s[pos])
+		return (prev != next) == (a == aWordB)
+	}
+	return false
+}
+
+// backtrack reports whether n matches somewhere in s, trying every way the
+// groups can be assigned (for backreferences).
+func backtrack(n *node, s []byte) bool {
+	var caps [32][2]int
+	for i := range caps {
+		caps[i] = [2]int{-1, -1}
+	}
+	var m func(n *node, pos int, k func(int) bool) bool
+	var rep func(n *node, count, pos int, k func(int) bool) bool
+	m = func(n *node, pos int, k func(int) bool) bool {
+		switch n.kind {
+		case nSet:
+			return pos < len(s) && n.set[s[pos]] && k(pos+1)
+		case nAssert:
+			return assertOK(n.assert, s, pos) && k(pos)
+		case nCat:
+			var seq func(i, pos int) bool
+			seq = func(i, pos int) bool {
+				if i == len(n.subs) {
+					return k(pos)
+				}
+				return m(n.subs[i], pos, func(p int) bool { return seq(i+1, p) })
+			}
+			return seq(0, pos)
+		case nAlt:
+			for _, sub := range n.subs {
+				if m(sub, pos, k) {
+					return true
+				}
+			}
+			return false
+		case nGroup:
+			g := n.min
+			return m(n.subs[0], pos, func(e int) bool {
+				old := caps[g]
+				caps[g] = [2]int{pos, e}
+				if k(e) {
+					return true
+				}
+				caps[g] = old
+				return false
+			})
+		case nBackref:
+			c := caps[n.min]
+			if c[0] < 0 {
+				return false
+			}
+			l := c[1] - c[0]
+			return pos+l <= len(s) && string(s[pos:pos+l]) == string(s[c[0]:c[1]]) && k(pos+l)
+		case nRep:
+			return rep(n, 0, pos, k)
+		}
+		return false
+	}
+	rep = func(n *node, count, pos int, k func(int) bool) bool {
+		if count < n.min {
+			return m(n.subs[0], pos, func(p int) bool { return rep(n, count+1, p, k) })
+		}
+		if n.max != repInf && count >= n.max {
+			return k(pos)
+		}
+		// One more iteration, if it moves on (an empty one would loop).
+		if m(n.subs[0], pos, func(p int) bool { return p > pos && rep(n, count+1, p, k) }) {
+			return true
+		}
+		return k(pos)
+	}
+	for start := 0; start <= len(s); start++ {
+		if m(n, start, func(int) bool { return true }) {
+			return true
+		}
 	}
 	return false
 }

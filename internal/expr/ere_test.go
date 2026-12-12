@@ -22,9 +22,43 @@ func TestEREMacOS(t *testing.T) {
 		{"[a-[:digit:]]", "5", "E"}, {"$*", "x", "E"}, {"[[:<:]]*", "x", "E"},
 		{"[\xe0-\xff]", "\xe9", "1"}, {"[[:alpha:]]", "\xe9", "0"}, {"[\xe9-.]", "a", "E"},
 	}
+	checkERE(t, cases, false)
+}
+
+// Results of glibc's regcomp(REG_EXTENDED|REG_NOSUB) + regexec (samtools on
+// Linux), read from glibc's regcomp.c (RE_SYNTAX_POSIX_EXTENDED) and checked
+// against glibc by TestEREAgainstLibc on Linux.
+func TestEREGlibc(t *testing.T) {
+	cases := []struct{ pat, subj, want string }{
+		{"abc", "xabcx", "1"}, {"\\d", "5", "0"}, {"\\d", "d", "1"}, {"\\w", "a", "1"}, {"\\w", "-", "0"},
+		{"\\W", "-", "1"}, {"\\s", " ", "1"}, {"\\S", " ", "0"}, {"a\\b", "a b", "1"}, {"a\\b", "ab", "0"},
+		{"a\\B", "ab", "1"}, {"\\<a", "b a", "1"}, {"\\<a", "ba", "0"}, {"a\\>", "ab", "0"}, {"\\`a", "ba", "0"},
+		{"a\\'", "ba", "1"}, {"\\b*", "a", "E"}, {"\\w*", "-", "1"},
+		{"[[:alpha:]]+", "abc", "1"}, {"a{2}", "aa", "1"}, {"a{", "a{", "E"}, {"a{x}", "a{x}", "E"}, {"*a", "a", "E"},
+		{"a|", "b", "1"}, {"()", "x", "1"}, {"(a|)", "b", "1"}, {"|", "", "1"}, {"\\1", "1", "E"}, {"(a)\\1", "aa", "1"},
+		{"(a)\\1", "a1", "0"}, {"(a\\1)", "aa", "E"}, {"(a)(b)\\2\\1", "abba", "1"}, {"(a*)b\\1", "aabaa", "1"},
+		{"(a*)b\\1$", "aaba", "1"}, {"(a|b)*\\1", "abb", "1"}, {"(a)|\\1", "b", "0"},
+		{"[]a]", "]", "1"}, {"[^]a]", "b", "1"}, {"a**", "aa", "1"}, {"+a", "a", "E"}, {"a+?", "b", "1"},
+		{".", "\xc3\xa9", "1"}, {"^.$", "\xc3\xa9", "0"}, {"\\n", "n", "1"}, {"a{,2}", "a", "1"}, {"a{,2}", "a{,2}", "1"},
+		{"a{1,2}{2}", "aa", "1"}, {"[[.a.]]", "a", "1"}, {"[[=a=]]", "a", "1"}, {"[a-]", "-", "1"},
+		{"[z-a]", "z", "E"}, {"a\\", "a", "E"}, {"^*", "*", "E"}, {"{1}", "x", "E"}, {"{", "{", "E"}, {"^{", "{", "E"},
+		{"$a", "$a", "0"}, {"(^a)", "a", "1"}, {"", "x", "1"}, {"a)", "a)", "1"}, {"}", "}", "1"},
+		{"a{256}", "a", "0"}, {"a{32768}", "a", "E"}, {"a{1", "a{1", "E"}, {"a{2,1}", "aa", "E"},
+		{"a{}", "a", "E"}, {"a{,}", "", "1"}, {"a{1,2,3}", "a", "E"}, {"({1})", "x", "E"}, {"a{0}", "b", "1"},
+		{"[[:<:]]ab", "x ab", "E"}, {"[[:foo:]]", "a", "E"}, {"[[.hyphen.]]", "-", "E"}, {"[[.ab.]]", "a", "E"},
+		{"[a-c-e]", "d", "E"}, {"[--a]", "-", "1"}, {"[a", "a", "E"}, {"(a", "a", "E"},
+		{"[]-a]", "^", "1"}, {"^^", "x", "1"}, {"(^)*", "x", "1"},
+		{"[a-[:digit:]]", "5", "E"}, {"$*", "x", "E"},
+		{"[\xe0-\xff]", "\xe9", "1"}, {"[[:alpha:]]", "\xe9", "0"}, {"[\xe9-.]", "a", "E"}, {"[\\w]", "\\", "1"},
+	}
+	checkERE(t, cases, true)
+}
+
+func checkERE(t *testing.T, cases []struct{ pat, subj, want string }, gnu bool) {
+	t.Helper()
 	for _, c := range cases {
 		got := "E"
-		if re, err := CompileERE([]byte(c.pat)); err == nil {
+		if re, err := compileERE([]byte(c.pat), gnu); err == nil {
 			got = "0"
 			if re.Match([]byte(c.subj)) {
 				got = "1"
