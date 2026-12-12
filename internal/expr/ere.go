@@ -160,10 +160,17 @@ func lit(c byte) *node {
 	return &node{kind: nSet, set: &s}
 }
 
-// pERE is p_ere: branches separated by '|', each non-empty.
+// pERE is p_ere: branches separated by '|', each non-empty (glibc: may be
+// empty). glibc's parse_reg_exp lets a backreference name only a group closed
+// before the alternation or in its own branch.
 func (q *ereParser) pERE(stop int) *node {
 	var alts []*node
+	initial, accumulated := q.completed, uint32(0)
 	for {
+		if len(alts) > 0 {
+			accumulated |= q.completed
+			q.completed = initial
+		}
 		var cat []*node
 		for q.more() && q.peek() != '|' && int(q.peek()) != stop {
 			cat = append(cat, q.pEREExp())
@@ -180,6 +187,7 @@ func (q *ereParser) pERE(stop int) *node {
 			break
 		}
 	}
+	q.completed |= accumulated
 	if len(alts) == 1 {
 		return alts[0]
 	}
