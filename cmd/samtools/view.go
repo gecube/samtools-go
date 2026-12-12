@@ -5,10 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"strings"
-
-	"github.com/biogo/hts/bgzf"
 
 	"github.com/gecube/hts-ports/go/internal/hts"
 )
@@ -42,6 +39,9 @@ type viewSettings struct {
 	flagAnyOn, flagAllOff int
 	removeFlag, addFlag   int
 	keepTag, removeTag    map[uint16]bool
+	rnHash                map[string]bool // -N read names
+	rnDiscard             bool            // -N ^file
+	filter                viewFilter      // -e expression
 	isCount               bool
 	count                 int64
 	header                *hts.Header
@@ -95,17 +95,15 @@ func (s *samWriter) close() error {
 type bamWriter struct {
 	f   *os.File
 	bw  *bufio.Writer
-	bg  *bgzf.Writer
+	bg  *hts.BGZFWriter
 	buf []byte
 }
 
+// newBAMWriter writes BAM to f; level < 0 is the default, threads the
+// number of compression workers (0: compress in the caller).
 func newBAMWriter(f *os.File, level, threads int) (*bamWriter, error) {
 	bw := bufio.NewWriterSize(f, 1<<20)
-	bg, err := bgzf.NewWriterLevel(bw, level, threads)
-	if err != nil {
-		return nil, err
-	}
-	return &bamWriter{f: f, bw: bw, bg: bg}, nil
+	return &bamWriter{f: f, bw: bw, bg: hts.NewBGZFWriter(bw, level, threads)}, nil
 }
 
 func (w *bamWriter) writeHeader(h *hts.Header) error {
@@ -118,6 +116,9 @@ func (w *bamWriter) writeHeader(h *hts.Header) error {
 
 func (w *bamWriter) write(h *hts.Header, b *hts.Record) error {
 	w.buf = b.AppendBAM(w.buf[:0])
+	if err := w.bg.FlushTry(len(w.buf)); err != nil {
+		return err
+	}
 	_, err := w.bg.Write(w.buf)
 	return err
 }
@@ -266,6 +267,41 @@ func mainView(args []string) (ret int) {
 		case '1':
 			compressLevel = 1
 		case 'S':
+		case 'N':
+			// add_read_names_file / populate_lookup_from_file
+			fn := o.arg
+			discard := strings.HasPrefix(fn, "^")
+			if st.rnHash != nil && st.rnDiscard != discard {
+				printError("view", "cannot mix include and exclude read-name files in the same command line")
+				return 1
+			}
+			if st.rnHash == nil {
+				st.rnHash = map[string]bool{}
+			}
+			st.rnDiscard = discard
+			if discard {
+				fn = fn[1:]
+			}
+			data, err := os.ReadFile(fn)
+			if err != nil {
+				printError("view", "failed to open \"%s\" for reading: %v", fn, err)
+				return 1
+			}
+			for _, w := range strings.Fields(string(data)) {
+				// fscanf("%1023s"): longer words are split in 1023-byte pieces.
+				for len(w) > 1023 {
+					st.rnHash[w[:1023]] = true
+					w = w[1023:]
+				}
+				st.rnHash[w] = true
+			}
+		case 'e':
+			f, err := compileViewFilter(o.arg)
+			if err != nil {
+				printError("main_samview", "Couldn't initialise filter")
+				return 1
+			}
+			st.filter = f
 		case optNoPG:
 			noPG = true
 		case optKeepTag:
@@ -467,32 +503,51 @@ func mainView(args []string) (ret int) {
 	return ret
 }
 
-// readThreads is the number of concurrent BGZF decompressors biogo's reader
-// uses. Go's inflate is about 4x slower than libdeflate, so the port always
-// decompresses on a few goroutines; -@ N asks for more. Output never depends
-// on it.
+// readThreads is the number of BGZF decompression workers for samtools'
+// -@ N ("N additional threads"): N, and none without -@ (htslib then
+// decompresses in the calling thread). Reading and writing each get N
+// workers; htslib shares one pool of N between them.
 func readThreads(n int) int {
-	return max(min(8, runtime.NumCPU()/2), 2, n+1)
+	return max(n, 0)
 }
 
-// writeThreads is the number of concurrent BGZF compressors.
+// writeThreads is the number of BGZF compression workers for -@ N.
 func writeThreads(n int) int {
-	return max(4, n)
+	return max(n, 0)
 }
 
-// passes is process_aln for the filters this port implements: 0 keep.
-func (st *viewSettings) passes(b *hts.Record) bool {
+// viewFilter is a compiled -e expression (hts_filter_t): sam_passes_filter
+// returns 1 pass, 0 fail, < 0 error.
+type viewFilter func(h *hts.Header, b *hts.Record) int
+
+// processAln is process_aln for the filters this port implements: 0 keep,
+// 1 reject, -1 error.
+func (st *viewSettings) processAln(b *hts.Record) int {
+	if st.filter != nil {
+		r := st.filter(st.header, b)
+		if r < 0 {
+			return -1
+		}
+		if r == 0 {
+			return 1
+		}
+	}
 	f := int(b.Flag)
 	if int(b.Qual) < st.minMapQ || f&st.flagOn != st.flagOn || f&st.flagOff != 0 {
-		return false
+		return 1
 	}
 	if st.flagAllOff != 0 && f&st.flagAllOff == st.flagAllOff {
-		return false
+		return 1
 	}
 	if st.flagAnyOn != 0 && f&st.flagAnyOn == 0 {
-		return false
+		return 1
 	}
-	return true
+	if st.rnHash != nil {
+		if !st.rnHash[b.QnameString()] != st.rnDiscard {
+			return 1
+		}
+	}
+	return 0
 }
 
 // adjustTags is sam_view.c's adjust_tags.
@@ -514,7 +569,10 @@ func (st *viewSettings) adjustTags(b *hts.Record) bool {
 // processOne is process_one_record: ok is false on error; writeErr is set
 // when the error was a failed write (check_sam_write1's *retp).
 func (st *viewSettings) processOne(b *hts.Record) (ok, writeErr bool) {
-	if !st.passes(b) {
+	switch st.processAln(b) {
+	case -1:
+		return false, false
+	case 1:
 		return true, false
 	}
 	if !st.isCount {

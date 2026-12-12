@@ -413,3 +413,51 @@ func (b *Record) FilterAux(keep func(key uint16) bool) bool {
 	b.Data = d[:to]
 	return true
 }
+
+// AuxGet is bam_aux_get: the offset of the tag's type byte, -1 when absent,
+// -2 when the aux data is corrupt.
+func (b *Record) AuxGet(tag string) int { return b.auxGet(tag) }
+
+// AuxZ is bam_aux2Z: the string value of a Z or H tag at off.
+func (b *Record) AuxZ(off int) (string, bool) {
+	d := b.Data
+	if d[off] != 'Z' && d[off] != 'H' {
+		return "", false
+	}
+	s := d[off+1:]
+	for i, c := range s {
+		if c == 0 {
+			return string(s[:i]), true
+		}
+	}
+	return string(s), true
+}
+
+// AuxDel is bam_aux_del for the tag whose type byte is at off.
+func (b *Record) AuxDel(off int) bool {
+	next := skipAux(b.Data, off, len(b.Data))
+	if next < 0 {
+		return false
+	}
+	start := off - 2
+	b.Data = append(b.Data[:start], b.Data[next:]...)
+	return true
+}
+
+// AuxAppendZ is bam_aux_append(b, tag, 'Z', len(v)+1, v).
+func (b *Record) AuxAppendZ(tag, v string) {
+	b.Data = append(b.Data, tag[0], tag[1], 'Z')
+	b.Data = append(b.Data, v...)
+	b.Data = append(b.Data, 0)
+}
+
+// Qname returns the read name bytes (C string).
+func (b *Record) Qname() []byte {
+	q := b.Data[:b.LQname]
+	for i, c := range q {
+		if c == 0 {
+			return q[:i]
+		}
+	}
+	return q
+}

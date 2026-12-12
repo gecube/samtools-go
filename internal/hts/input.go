@@ -4,12 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
-	"encoding/binary"
 	"errors"
 	"io"
 	"os"
-
-	"github.com/biogo/hts/bgzf"
 )
 
 // Format is the detected content format of an input (hts_detect_format2).
@@ -33,7 +30,7 @@ const (
 )
 
 // Input is an opened file (or standard input) after format detection, read
-// through biogo's BGZF reader.
+// through the BGZF reader of bgzf.go.
 type Input struct {
 	Name        string
 	Format      Format
@@ -44,19 +41,15 @@ type Input struct {
 	seekable bool
 	threads  int
 
-	bg  *bgzf.Reader
+	bg  *BGZFReader
 	err error
 
 	// readErr is set once a read failed (htslib's fp->errcode), which makes
 	// bgzf_close, and so hts_close, fail.
 	readErr error
 
-	// stream buffers reads for sequential use (no Tell or Seek).
-	stream *bufio.Reader
-
-	// Size of the gzip member starting at a file offset, read from the
-	// raw file to normalise virtual offsets as htslib's bgzf_tell does.
-	bsize map[int64]int64
+	// stream marks sequential use (Tell and Seek are not used then).
+	stream bool
 }
 
 // IsSequence reports whether the input is sequence data (format category
@@ -64,9 +57,10 @@ type Input struct {
 func (in *Input) IsSequence() bool { return in.Format == FormatBAM || in.Format == FormatSAM }
 
 // Open opens name ("-" is standard input) and detects its format. threads
-// is the number of concurrent BGZF decompressors biogo may use.
+// is the number of BGZF decompression workers (samtools -@; 0 decompresses
+// in the caller).
 func Open(name string, threads int) (*Input, error) {
-	in := &Input{Name: name, threads: threads, bsize: map[int64]int64{}}
+	in := &Input{Name: name, threads: threads}
 	var peek func(n int) []byte
 	if name == "-" {
 		in.f = os.Stdin
@@ -162,29 +156,24 @@ func (in *Input) start() error {
 		in.err = errors.New("not BGZF compressed")
 		return in.err
 	}
-	bg, err := bgzf.NewReader(in.src, in.threads)
-	if err != nil {
-		in.err = err
-		in.readErr = err
-		return err
+	var ra io.ReaderAt
+	if in.seekable {
+		ra = in.f
 	}
-	in.bg = bg
+	in.bg = NewBGZFReader(in.src, ra, in.threads)
 	return nil
 }
 
 // Read reads exactly len(p) bytes unless the stream ends or fails, like
 // htslib's bgzf_read: it returns the number of bytes read, and an error only
 // when the stream is damaged (a clean end of data is n < len(p), nil).
-// biogo also rejects blocks whose ISIZE is wrong, which htslib accepts; no
-// workaround (findings/biogo-bgzf-isize-mismatch.md).
+// Like htslib, and unlike biogo, a wrong ISIZE is not an error
+// (findings/biogo-bgzf-isize-mismatch.md).
 func (in *Input) Read(p []byte) (int, error) {
 	if err := in.start(); err != nil {
 		return 0, err
 	}
-	var r io.Reader = in.bg
-	if in.stream != nil {
-		r = in.stream
-	}
+	r := in.bg
 	n := 0
 	for n < len(p) {
 		k, err := r.Read(p[n:])
@@ -203,52 +192,23 @@ func (in *Input) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// Stream switches the input to buffered sequential reading: faster for
-// record-by-record reads, but Tell and Seek may no longer be used.
+// Stream marks the input as read sequentially only (kept for callers; the
+// reader needs no extra buffering).
 func (in *Input) Stream() {
-	if in.start() == nil && in.stream == nil {
-		in.stream = bufio.NewReaderSize(in.bg, 1<<16)
+	if in.start() == nil {
+		in.stream = true
 	}
 }
 
 // Tell returns the virtual offset of the next byte to read, normalised as
 // htslib's bgzf_tell: at the end of a block it points at the start of the
-// next block, offset 0. biogo's LastChunk().End keeps (block, length)
-// instead; see findings/biogo-bgzf-virtual-offset-block-end.md.
+// next block, offset 0 (biogo's LastChunk().End keeps (block, length):
+// findings/biogo-bgzf-virtual-offset-block-end.md).
 func (in *Input) Tell() uint64 {
 	if in.bg == nil {
 		return 0
 	}
-	if in.stream != nil {
-		panic("hts: Tell on a streaming input")
-	}
-	end := in.bg.LastChunk().End
-	if in.bg.BlockLen() == 0 && end.Block > 0 {
-		// findings/biogo-bgzf-virtual-offset-block-end.md
-		if next, ok := in.nextBlock(end.File); ok {
-			return uint64(next) << 16
-		}
-	}
-	return uint64(end.File)<<16 | uint64(end.Block)
-}
-
-// nextBlock returns the file offset after the block at base, from the block's
-// own BSIZE field: biogo's Reader.Header can be stale after Seek.
-// findings/biogo-bgzf-seek-stale-header.md
-func (in *Input) nextBlock(base int64) (int64, bool) {
-	if sz, ok := in.bsize[base]; ok {
-		return base + sz, true
-	}
-	if !in.seekable {
-		return 0, false
-	}
-	var h [18]byte
-	if _, err := in.f.ReadAt(h[:], base); err != nil {
-		return 0, false
-	}
-	sz := int64(binary.LittleEndian.Uint16(h[16:])) + 1
-	in.bsize[base] = sz
-	return base + sz, true
+	return in.bg.Tell()
 }
 
 // Seek moves to a virtual offset.
@@ -256,10 +216,35 @@ func (in *Input) Seek(voff uint64) error {
 	if err := in.start(); err != nil {
 		return err
 	}
-	if in.stream != nil {
-		panic("hts: Seek on a streaming input")
+	return in.bg.Seek(voff)
+}
+
+// RestOfBlock is the state bam_cat / bam_reheader copy from after reading
+// the header: the uncompressed bytes left in the current block, and the file
+// offset of the next block (raw copying starts there).
+func (in *Input) RestOfBlock() ([]byte, int64, error) {
+	if err := in.start(); err != nil {
+		return nil, 0, err
 	}
-	return in.bg.Seek(bgzf.Offset{File: int64(voff >> 16), Block: uint16(voff & 0xffff)})
+	if !in.seekable {
+		return nil, 0, errors.New("raw block copy needs a seekable file")
+	}
+	var rest []byte
+	if n := in.bg.BlockLen(); n > 0 {
+		rest = make([]byte, n)
+		if k, err := in.Read(rest); k != n || err != nil {
+			return nil, 0, errors.New("short read")
+		}
+	}
+	return rest, int64(in.bg.Tell() >> 16), nil
+}
+
+// File returns the underlying file (for raw copies), nil for stdin.
+func (in *Input) File() *os.File {
+	if !in.seekable {
+		return nil
+	}
+	return in.f
 }
 
 var eofMarker = []byte("\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00\x42\x43\x02\x00\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00")

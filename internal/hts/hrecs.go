@@ -15,15 +15,29 @@ type hrecs struct {
 	pgHash      map[string]int
 	refsChanged int
 
-	// Lines in output order (htslib's global list) and the last line of
-	// each type (the type ring's prev).
-	first      *hline
-	lastOfType map[string]*hline
-	nlines     int
+	// Lines in output order (htslib's global list) and, per type, the
+	// lines in the order they were added (the type ring).
+	first  *hline
+	byType map[string][]*hline
+	nlines int
 
-	// @PG lines in the order seen, for sam_hdr_link_pg.
+	// @RG lines (first line of each ID, hrecs->rg) and all @PG lines
+	// (hrecs->pg), in the order seen.
+	rgs   []*hline
 	pgs   []*hline
 	idCnt int
+}
+
+func newHrecs() *hrecs {
+	return &hrecs{refHash: map[string]int{}, rgHash: map[string]int{}, pgHash: map[string]int{},
+		refsChanged: -1, byType: map[string][]*hline{}, idCnt: 1}
+}
+
+func (hr *hrecs) lastOfType(typ string) *hline {
+	if ls := hr.byType[typ]; len(ls) > 0 {
+		return ls[len(ls)-1]
+	}
+	return nil
 }
 
 type hrecRef struct {
@@ -68,6 +82,12 @@ func (hr *hrecs) listAdd(l, after *hline) {
 // tags with an empty value are dropped; the line goes after the last line of
 // its type, or at the end.
 func (hr *hrecs) add(typ string, kv ...string) error {
+	if typ == "HD" {
+		if hd := hr.findTypeID("HD", "", ""); hd != nil {
+			hd.update(kv...)
+			return nil
+		}
+	}
 	l := &hline{typ: typ}
 	for i := 0; i+1 < len(kv); i += 2 {
 		if kv[i+1] == "" {
@@ -75,8 +95,8 @@ func (hr *hrecs) add(typ string, kv ...string) error {
 		}
 		l.tags = append(l.tags, kv[i]+":"+kv[i+1])
 	}
-	hr.listAdd(l, hr.lastOfType[typ])
-	hr.lastOfType[typ] = l
+	hr.listAdd(l, hr.lastOfType(typ))
+	hr.byType[typ] = append(hr.byType[typ], l)
 	return hr.updateHashes(l)
 }
 
@@ -91,8 +111,7 @@ func (h *Header) FillHrecs() error {
 	if h.hrecs != nil {
 		return nil
 	}
-	hr := &hrecs{refHash: map[string]int{}, rgHash: map[string]int{}, pgHash: map[string]int{},
-		refsChanged: -1, lastOfType: map[string]*hline{}, idCnt: 1}
+	hr := newHrecs()
 	for tid, name := range h.TargetName {
 		if _, ok := hr.refHash[name]; ok {
 			Errorf("sam_hrecs_refs_from_targets_array] Duplicate entry \"%s\" in target list", name)
@@ -119,8 +138,14 @@ func (h *Header) FillHrecs() error {
 		}
 	}
 	h.hrecs = hr
+	h.syncTargets()
+	return nil
+}
+
+// syncTargets is rebuild_target_arrays / sam_hdr_update_target_arrays.
+func (h *Header) syncTargets() {
+	hr := h.hrecs
 	if hr.refsChanged >= 0 {
-		// sam_hdr_update_target_arrays
 		for i := hr.refsChanged; i < len(hr.refs); i++ {
 			if i >= len(h.TargetName) {
 				h.TargetName = append(h.TargetName, hr.refs[i].name)
@@ -138,7 +163,6 @@ func (h *Header) FillHrecs() error {
 		h.TargetLen = h.TargetLen[:len(hr.refs)]
 		hr.refsChanged = -1
 	}
-	return nil
 }
 
 // parseLines is sam_hrecs_parse_lines.
@@ -158,7 +182,7 @@ func (hr *hrecs) parseLines(hdr []byte) error {
 			return err
 		}
 		hr.listAdd(l, nil)
-		hr.lastOfType[l.typ] = l
+		hr.byType[l.typ] = append(hr.byType[l.typ], l)
 		parsed = append(parsed, l)
 		i += lineLen + 1
 	}
@@ -350,7 +374,8 @@ func (hr *hrecs) updateHashes(l *hline) error {
 			Warn("sam_hrecs_update_hashes] Duplicate entry \"%s\" in sam header", id)
 			return nil
 		}
-		hr.rgHash[id] = len(hr.rgHash)
+		hr.rgHash[id] = len(hr.rgs)
+		hr.rgs = append(hr.rgs, l)
 	case "PG":
 		id, has := "", false
 		for _, t := range l.tags {
@@ -509,4 +534,301 @@ func (hr *hrecs) rebuiltText(dst []byte) []byte {
 		}
 	}
 	return dst
+}
+
+// findTypeID is sam_hrecs_find_type_id: SQ/SN, RG/ID and PG/ID through the
+// hashes, else the first line of the type (key "") or the first line whose
+// key tag (any occurrence) has the value.
+func (hr *hrecs) findTypeID(typ, key, val string) *hline {
+	if key != "" {
+		switch {
+		case typ == "SQ" && key == "SN":
+			if k, ok := hr.refHash[val]; ok {
+				return hr.refs[k].ty
+			}
+			return nil
+		case typ == "RG" && key == "ID":
+			if k, ok := hr.rgHash[val]; ok {
+				return hr.rgs[k]
+			}
+			return nil
+		case typ == "PG" && key == "ID":
+			if k, ok := hr.pgHash[val]; ok {
+				return hr.pgs[k]
+			}
+			return nil
+		}
+	}
+	ls := hr.byType[typ]
+	if len(ls) == 0 {
+		return nil
+	}
+	if key == "" {
+		return ls[0]
+	}
+	for _, l := range ls {
+		for _, t := range l.tags {
+			if t[:2] == key && t[3:] == val {
+				return l
+			}
+		}
+	}
+	return nil
+}
+
+// findTypePos is sam_hrecs_find_type_pos.
+func (hr *hrecs) findTypePos(typ string, idx int) *hline {
+	if idx < 0 {
+		return nil
+	}
+	switch typ {
+	case "SQ":
+		if idx < len(hr.refs) {
+			return hr.refs[idx].ty
+		}
+		return nil
+	case "RG":
+		if idx < len(hr.rgs) {
+			return hr.rgs[idx]
+		}
+		return nil
+	case "PG":
+		if idx < len(hr.pgs) {
+			return hr.pgs[idx]
+		}
+		return nil
+	}
+	if ls := hr.byType[typ]; idx < len(ls) {
+		return ls[idx]
+	}
+	return nil
+}
+
+// countLines is sam_hdr_count_lines.
+func (hr *hrecs) countLines(typ string) int {
+	switch typ {
+	case "SQ":
+		return len(hr.refs)
+	case "RG":
+		return len(hr.rgs)
+	case "PG":
+		return len(hr.pgs)
+	}
+	return len(hr.byType[typ])
+}
+
+// text is build_header_line: "@TY\ttag..." without a newline.
+func (l *hline) text() string {
+	n := 3
+	for _, t := range l.tags {
+		n += 1 + len(t)
+	}
+	b := make([]byte, 0, n)
+	b = append(b, '@')
+	b = append(b, l.typ...)
+	for _, t := range l.tags {
+		b = append(b, '\t')
+		b = append(b, t...)
+	}
+	return string(b)
+}
+
+// tag is sam_hrecs_find_key: the value of the first tag with the key.
+func (l *hline) tag(key string) (string, bool) {
+	return findKey(l, key)
+}
+
+// update is sam_hrecs_vupdate: replace the first tag with each key, or
+// append it.
+func (l *hline) update(kv ...string) {
+	for i := 0; i+1 < len(kv); i += 2 {
+		k, v := kv[i], kv[i+1]
+		done := false
+		for j, t := range l.tags {
+			if t[:2] == k {
+				l.tags[j] = k + ":" + v
+				done = true
+				break
+			}
+		}
+		if !done {
+			l.tags = append(l.tags, k+":"+v)
+		}
+	}
+}
+
+// removeKey is sam_hrecs_remove_key (no @SQ AN bookkeeping).
+func (l *hline) removeKey(key string) {
+	for j, t := range l.tags {
+		if t[:2] == key {
+			l.tags = append(l.tags[:j:j], l.tags[j+1:]...)
+			return
+		}
+	}
+}
+
+// EnsureHrecs parses the header if it was not parsed yet.
+func (h *Header) EnsureHrecs() error { return h.FillHrecs() }
+
+// AddLines is sam_hdr_add_lines.
+func (h *Header) AddLines(text string) error {
+	if text == "" {
+		return nil
+	}
+	if err := h.FillHrecs(); err != nil {
+		return err
+	}
+	if err := h.hrecs.parseLines([]byte(text)); err != nil {
+		return err
+	}
+	h.syncTargets()
+	return nil
+}
+
+// CountLines is sam_hdr_count_lines (-1 when the header does not parse).
+func (h *Header) CountLines(typ string) int {
+	if h.FillHrecs() != nil {
+		return -1
+	}
+	return h.hrecs.countLines(typ)
+}
+
+// FindTagPos is sam_hdr_find_tag_pos: 0 found, -1 not found, -2 error.
+func (h *Header) FindTagPos(typ string, pos int, key string) (string, int) {
+	if h.FillHrecs() != nil {
+		return "", -2
+	}
+	l := h.hrecs.findTypePos(typ, pos)
+	if l == nil {
+		return "", -1
+	}
+	v, ok := l.tag(key)
+	if !ok || len(v) < 1 {
+		return "", -1
+	}
+	return v, 0
+}
+
+// FindLineID is sam_hdr_find_line_id (key "" for the first line of type).
+func (h *Header) FindLineID(typ, key, val string) (string, int) {
+	if h.FillHrecs() != nil {
+		return "", -2
+	}
+	l := h.hrecs.findTypeID(typ, key, val)
+	if l == nil {
+		return "", -1
+	}
+	return l.text(), 0
+}
+
+// FindLinePos is sam_hdr_find_line_pos.
+func (h *Header) FindLinePos(typ string, pos int) (string, int) {
+	if h.FillHrecs() != nil {
+		return "", -2
+	}
+	l := h.hrecs.findTypePos(typ, pos)
+	if l == nil {
+		return "", -1
+	}
+	return l.text(), 0
+}
+
+// UpdateHD is sam_hdr_update_line(h, "HD", NULL, NULL, kv...): -1 when the
+// header has no @HD line or does not parse.
+func (h *Header) UpdateHD(kv ...string) int {
+	if h.FillHrecs() != nil {
+		return -1
+	}
+	hd := h.hrecs.findTypeID("HD", "", "")
+	if hd == nil {
+		return -1
+	}
+	hd.update(kv...)
+	return 0
+}
+
+// AddLine is sam_hdr_add_line.
+func (h *Header) AddLine(typ string, kv ...string) int {
+	if h.FillHrecs() != nil {
+		return -1
+	}
+	if h.hrecs.add(typ, kv...) != nil {
+		return -1
+	}
+	h.syncTargets()
+	return 0
+}
+
+// RemoveTagHD is sam_hdr_remove_tag_hd / sam_hdr_remove_tag_id(h, "HD",
+// NULL, NULL, key): -1 when there is no @HD line.
+func (h *Header) RemoveTagHD(key string) int {
+	if h.FillHrecs() != nil {
+		return -1
+	}
+	hd := h.hrecs.findTypeID("HD", "", "")
+	if hd == nil {
+		return -1
+	}
+	hd.removeKey(key)
+	return 0
+}
+
+// LineIndex is sam_hdr_line_index for RG/PG (by ID) and SQ (by SN).
+func (h *Header) LineIndex(typ, name string) int {
+	if h.FillHrecs() != nil {
+		return -2
+	}
+	var m map[string]int
+	switch typ {
+	case "SQ":
+		m = h.hrecs.refHash
+	case "RG":
+		m = h.hrecs.rgHash
+	case "PG":
+		m = h.hrecs.pgHash
+	default:
+		return -1
+	}
+	if k, ok := m[name]; ok {
+		return k
+	}
+	return -1
+}
+
+// LineName is sam_hdr_line_name for RG/PG (ID) and SQ (SN).
+func (h *Header) LineName(typ string, pos int) (string, bool) {
+	if h.FillHrecs() != nil {
+		return "", false
+	}
+	hr := h.hrecs
+	switch typ {
+	case "SQ":
+		if pos < len(hr.refs) {
+			return hr.refs[pos].name, true
+		}
+	case "RG":
+		if pos < len(hr.rgs) {
+			v, _ := findKey(hr.rgs[pos], "ID")
+			return v, true
+		}
+	case "PG":
+		if pos < len(hr.pgs) {
+			v, _ := findKey(hr.pgs[pos], "ID")
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// Dup is sam_hdr_dup for an unparsed header (text and targets copied).
+func (h *Header) Dup() *Header {
+	n := &Header{Text: append([]byte(nil), h.Text...),
+		TargetName: append([]string(nil), h.TargetName...),
+		TargetLen:  append([]uint32(nil), h.TargetLen...)}
+	if h.hrecs != nil {
+		n.Text = h.hrecs.rebuiltText(nil)
+		n.TargetName = append([]string(nil), h.TargetName...)
+		_ = n.FillHrecs()
+	}
+	return n
 }

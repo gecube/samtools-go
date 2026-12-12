@@ -28,6 +28,16 @@ func run(args []string) int {
 		return mainFlagstat(args[1:])
 	case "quickcheck":
 		return mainQuickcheck(args[1:])
+	case "faidx":
+		return mainFaidx(args[1:])
+	case "sort":
+		return mainSort(args[1:])
+	case "merge":
+		return mainMerge(args[1:])
+	case "cat":
+		return mainCat(args[1:])
+	case "reheader":
+		return mainReheader(args[1:])
 	case "version", "--version":
 		fmt.Println("samtools 1.25 (Go port)")
 		return 0

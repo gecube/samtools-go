@@ -9,7 +9,7 @@ import (
 // printf("%g") and kputd.
 func TestCFormat(t *testing.T) {
 	cases := []struct {
-		in        float64
+		in       float64
 		g, kputd string
 	}{
 		{7608205, "7.60820e+06", "7.60820e+06"}, // exact tie rounded down: macOS keeps the zero
