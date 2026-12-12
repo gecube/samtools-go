@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/gecube/hts-ports/go/internal/hts"
+	"github.com/gecube/samtools-go/internal/hts"
 )
 
 func bufioWriter(f *os.File) *bufio.Writer { return bufio.NewWriterSize(f, 1<<20) }

@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/gecube/hts-ports/go/internal/hts"
+	"github.com/gecube/samtools-go/internal/hts"
 )
 
 const (

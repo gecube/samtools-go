@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/gecube/hts-ports/go/internal/hts"
+	"github.com/gecube/samtools-go/internal/hts"
 )
 
 func newStdout() *bufio.Writer { return bufio.NewWriterSize(os.Stdout, 1<<16) }

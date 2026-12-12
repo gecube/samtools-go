@@ -12,7 +12,7 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/gecube/hts-ports/go/internal/hts"
+	"github.com/gecube/samtools-go/internal/hts"
 )
 
 // Format of an indexed file (enum fai_format_options).

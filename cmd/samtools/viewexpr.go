@@ -1,8 +1,8 @@
 package main
 
 import (
-	"github.com/gecube/hts-ports/go/internal/expr"
-	"github.com/gecube/hts-ports/go/internal/hts"
+	"github.com/gecube/samtools-go/internal/expr"
+	"github.com/gecube/samtools-go/internal/hts"
 )
 
 // compileViewFilter is hts_filter_init for view -e. As in htslib it never

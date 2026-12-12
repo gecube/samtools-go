@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gecube/hts-ports/go/internal/expr"
+	"github.com/gecube/samtools-go/internal/expr"
 )
 
 // Support for `view -e`: htslib sam.c's bam_sym_lookup and bam_get_library.

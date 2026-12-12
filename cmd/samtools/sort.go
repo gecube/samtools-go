@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gecube/hts-ports/go/internal/hts"
+	"github.com/gecube/samtools-go/internal/hts"
 )
 
 // Sort orders of bam_sort.c this port implements.

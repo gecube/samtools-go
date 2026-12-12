@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/gecube/hts-ports/go/internal/faidx"
-	"github.com/gecube/hts-ports/go/internal/hts"
+	"github.com/gecube/samtools-go/internal/faidx"
+	"github.com/gecube/samtools-go/internal/hts"
 )
 
 // faidxCompBase is faidx.c's comp_base table.

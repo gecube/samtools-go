@@ -1,4 +1,4 @@
-module github.com/gecube/hts-ports/go
+module github.com/gecube/samtools-go
 
 go 1.27
 

@@ -5,7 +5,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/gecube/hts-ports/go/internal/hts"
+	"github.com/gecube/samtools-go/internal/hts"
 )
 
 func indexUsage(w io.Writer) {

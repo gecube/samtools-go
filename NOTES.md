@@ -27,18 +27,18 @@ Build: `go build -o bin/samtools ./cmd/samtools` (Go 1.27, klauspost/compress v1
 ## Decisions
 
 - Records are decoded and formatted from raw BAM bytes, not through biogo's `bam.Reader`/`sam.Record`: biogo's
-  SAM text differs (floats, `H` tags, header rewrites; see findings/biogo-*.md) and the header text must be kept
+  SAM text differs (floats, `H` tags, header rewrites; see [findings/biogo-*.md](https://github.com/gecube/hts-conformance/tree/main/findings)) and the header text must be kept
   byte for byte.
 - The BAI is built by a port of htslib's indexer, not biogo's `bam.Index` (panics on reads crossing a 16 kb tile;
-  different bin order and chunking): findings/biogo-index-tile-boundary-panic.md, findings/biogo-bai-layout.md.
+  different bin order and chunking): [findings/biogo-index-tile-boundary-panic.md](https://github.com/gecube/hts-conformance/blob/main/findings/biogo-index-tile-boundary-panic.md), [findings/biogo-bai-layout.md](https://github.com/gecube/hts-conformance/blob/main/findings/biogo-bai-layout.md).
 - Virtual offsets follow `bgzf_tell` (at a block end: next block, offset 0); biogo's reader did not
-  (findings/biogo-bgzf-virtual-offset-block-end.md, findings/biogo-bgzf-seek-stale-header.md).
+  ([findings/biogo-bgzf-virtual-offset-block-end.md](https://github.com/gecube/hts-conformance/blob/main/findings/biogo-bgzf-virtual-offset-block-end.md), [findings/biogo-bgzf-seek-stale-header.md](https://github.com/gecube/hts-conformance/blob/main/findings/biogo-bgzf-seek-stale-header.md)).
 - The header is parsed only when htslib parses it (adding @PG, region names), so failures and target-array changes
   happen in the same cases.
 - BGZF is the port's own codec (internal/hts/bgzf.go) over klauspost/compress/flate, with htslib's semantics
   (empty blocks skipped, CRC32 checked, ISIZE not, normalised virtual offsets, records kept within a block as
   `bgzf_flush_try` does; default level 7, the closest to htslib's default size). biogo's `bgzf` is tied to
-  compress/gzip and was 1.5x slower per core (findings/biogo-bgzf-compress-gzip-throughput.md); biogo/hts is no
+  compress/gzip and was 1.5x slower per core ([findings/biogo-bgzf-compress-gzip-throughput.md](https://github.com/gecube/hts-conformance/blob/main/findings/biogo-bgzf-compress-gzip-throughput.md)); biogo/hts is no
   longer a dependency.
 - `-@ N` gives N decompression workers for input and N compression workers for output (htslib shares one pool of
   N); without `-@`, (de)compression runs in the calling goroutine. With workers, reading adds one fetcher goroutine
@@ -59,4 +59,4 @@ Build: `go build -o bin/samtools ./cmd/samtools` (Go 1.27, klauspost/compress v1
   merge -h/-R/-L/-t/-X/-b, cat CRAM options, reheader -c/-i (BAM -i fails as in samtools), view filters other than
   -f/-F/-G/--rf/-q/-N/-e/--keep-tag/-x and flag edits.
 - A BGZF block with a wrong ISIZE is read like htslib does (CRC checked, ISIZE ignored); biogo rejected it
-  (findings/biogo-bgzf-isize-mismatch.md).
+  ([findings/biogo-bgzf-isize-mismatch.md](https://github.com/gecube/hts-conformance/blob/main/findings/biogo-bgzf-isize-mismatch.md)).
