@@ -39,8 +39,8 @@ written for the port that follows the platform's `regcomp` (`internal/expr/ere.g
 ## CI
 
 `.github/workflows/ci.yml`: build, vet and test on Linux and macOS (the tests compare `%g` and `regcomp` with the
-platform's own libc through cgo), then the conformance harness against samtools 1.25 on macOS (required) and Linux
-(reported, allowed to fail). Pushes leave out the 1M-read BAM; the weekly run and a manual run (`full`) include it.
+platform's own libc through cgo), then the conformance harness against samtools 1.25 built on macOS and on Linux.
+Pushes leave out the 1M-read BAM; the weekly run and a manual run (`full`) include it.
 
 ## Conformance
 
