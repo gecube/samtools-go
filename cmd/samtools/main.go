@@ -38,6 +38,16 @@ func run(args []string) int {
 		return mainCat(args[1:])
 	case "reheader":
 		return mainReheader(args[1:])
+	case "fixmate":
+		return mainFixmate(args[1:])
+	case "collate":
+		return mainCollate(args[1:])
+	case "fastq", "fasta", "bam2fq":
+		return mainFastq(args[0], args[1:])
+	case "import":
+		return mainImport(args[1:])
+	case "markdup":
+		return mainMarkdup(args[1:])
 	case "version", "--version":
 		fmt.Println("samtools 1.25 (Go port)")
 		return 0

@@ -583,3 +583,21 @@ func (z *BGZFWriter) Close() error {
 	_, err := z.w.Write(eofMarker)
 	return err
 }
+
+// Deflater is a BGZF block compressor that several single-threaded writers
+// may share (collate keeps 64 temporary files open; one compressor each
+// would cost more memory than samtools uses).
+type Deflater = deflater
+
+// NewDeflater returns a compressor for level (as NewBGZFWriter's).
+func NewDeflater(level int) *Deflater {
+	if level < 0 || level > 9 {
+		level = 7
+	}
+	return newDeflater(level)
+}
+
+// NewBGZFWriterShared is a single-threaded BGZF writer compressing with d.
+func NewBGZFWriterShared(w io.Writer, d *Deflater) *BGZFWriter {
+	return &BGZFWriter{w: w, level: d.level, buf: make([]byte, 0, bgzfBlockData), def: d}
+}
