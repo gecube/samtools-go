@@ -31,9 +31,9 @@ const (
 )
 
 type mdKey struct {
-	thisCoord, otherCoord        int64
-	thisRef, otherRef            int32
-	barcode, readGroup           int32
+	thisCoord, otherCoord         int64
+	thisRef, otherRef             int32
+	barcode, readGroup            int32
 	single, leftmost, orientation int8
 }
 
@@ -113,7 +113,7 @@ func (k *kList) shift() {
 
 type mdStats struct {
 	reading, writing, excluded, duplicate, single, pair, singleDup, examined int64
-	optical, singleOptical, npDuplicate, npOptDuplicate                     int64
+	optical, singleOptical, npDuplicate, npOptDuplicate                      int64
 }
 
 type dupMap struct {
@@ -574,12 +574,12 @@ func (p *mdParam) isOpticalDuplicate(ori, dup *hts.Record, maxDist int64, warnin
 }
 
 type mdCheck struct {
-	node              int
-	score, mateScore  int64
-	x, y              int64
-	opt               bool
-	beg, end          int
-	len               int32
+	node             int
+	score, mateScore int64
+	x, y             int64
+	opt              bool
+	beg, end         int
+	len              int32
 }
 
 type mdState struct {

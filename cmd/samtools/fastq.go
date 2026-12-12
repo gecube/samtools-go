@@ -12,27 +12,27 @@ import (
 // samtools fastq / fasta (bam_fastq.c) with htslib's FASTQ writer.
 
 type fqOpts struct {
-	fnse                                         string
-	fnr                                          [3]string
+	fnse                                          string
+	fnr                                           [3]string
 	has12, has12always, useOQ, copyTags, illumina bool
-	noSC, sc2aux                                 bool
-	flagOn, flagOff, flagAlloff, flagAnyon       int32
-	fasta                                        bool
-	defQual                                      int
-	barcodeTag, qualityTag                       string
-	indexFile                                    [2]string
-	indexFormat                                  string
-	haveIndexFormat                              bool
-	extraTags                                    string
-	haveExtra                                    bool
-	level                                        int
-	filterTag                                    string
-	filterVals                                   map[string]bool
-	scAuxTag                                     string
-	umi                                          bool
-	umiTag                                       string
-	threads                                      int
-	input                                        string
+	noSC, sc2aux                                  bool
+	flagOn, flagOff, flagAlloff, flagAnyon        int32
+	fasta                                         bool
+	defQual                                       int
+	barcodeTag, qualityTag                        string
+	indexFile                                     [2]string
+	indexFormat                                   string
+	haveIndexFormat                               bool
+	extraTags                                     string
+	haveExtra                                     bool
+	level                                         int
+	filterTag                                     string
+	filterVals                                    map[string]bool
+	scAuxTag                                      string
+	umi                                           bool
+	umiTag                                        string
+	threads                                       int
+	input                                         string
 }
 
 func fqUsage(cmd string) {
