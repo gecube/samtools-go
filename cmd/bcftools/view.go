@@ -221,7 +221,7 @@ func mainView(args []string) int {
 		if calcAC {
 			ac = calcACs(h, &rec, true, true)
 		}
-		if subset && rec.Errcode&3 != 0 { // BCF_ERR_CTG_UNDEF|BCF_ERR_TAG_UNDEF
+		if (subset || dropGT) && rec.Errcode != 0 { // the subset header cannot hold what the reader added
 			return fail("Undefined tags in the header, cannot proceed in the sample subset mode.\n")
 		}
 		if subset {

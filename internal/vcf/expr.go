@@ -3,6 +3,7 @@ package vcf
 import (
 	"fmt"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -1015,9 +1016,47 @@ func alleleType(ref, alt string) int {
 	return VarOther
 }
 
-// calcAC counts alleles in GT (bcf_calc_ac with BCF_UN_FMT).
+// calcAC is bcf_calc_ac(BCF_UN_INFO|BCF_UN_FMT): INFO/AC and AN when both are there, else GT.
 func calcAC(h *Header, r *Record) []int64 {
 	ac := make([]int64, r.NAllele)
+	if anID, acID := h.ID("AN"), h.ID("AC"); anID >= 0 && acID >= 0 {
+		an := int64(-1)
+		var acf *InfoField
+		for i := range r.Info {
+			z := &r.Info[i]
+			if z.Key == anID {
+				an = 0
+				if z.Len == 1 {
+					an = GetInt(z.Type, z.Data, 0)
+					if an == Int32Missing {
+						an = rawMissing(z.Type)
+					}
+				}
+			} else if z.Key == acID {
+				acf = z
+			}
+		}
+		if an >= 0 && acf != nil {
+			if acf.Len != r.NAllele-1 {
+				return ac
+			}
+			var nac int64
+			for i := 0; i < acf.Len; i++ {
+				v := GetInt(acf.Type, acf.Data, i)
+				if v == Int32Missing {
+					v = rawMissing(acf.Type)
+				}
+				ac[i+1] = v
+				nac += v
+			}
+			if an < nac {
+				Errorf("[E::bcf_calc_ac] Incorrect AN/AC counts at %s:%d", h.Ctgs[r.Rid], r.Pos+1)
+				os.Exit(1)
+			}
+			ac[0] = an - nac
+			return ac
+		}
+	}
 	gt := r.FindFmt(h.ID("GT"))
 	if gt == nil {
 		return ac
