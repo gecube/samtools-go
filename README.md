@@ -11,10 +11,12 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 |---|---|---|
 | 1 | `view`, `index`, `idxstats`, `flagstat`, `quickcheck` | 19,577 / 19,577 |
 | 2 | `sort`, `merge`, `cat`, `reheader`, `faidx`; `view -N`, `-e`, `@PG` | 25,453 / 25,453 |
-| 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 24,958 / 24,967 (9 known: samtools#2447) |
+| 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 25,770 / 25,779 (9 known: samtools#2447) |
+| 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter` | 33,929 / 33,935 (6 known: bcftools#2629, #2630) |
 
-Next: slice 4, VCF/BCF and the simple bcftools commands (a `bcftools` binary next to `samtools`), then
-`mpileup`/`call`, CRAM, minibwa.
+The build gives two binaries, `samtools` and `bcftools`.
+
+Next: slice 5, `mpileup`/`call`, then CRAM and minibwa.
 
 Limits for now:
 
@@ -30,6 +32,7 @@ Limits for now:
 
 ```sh
 go build -o bin/samtools ./cmd/samtools    # Go 1.27
+go build -o bin/bcftools ./cmd/bcftools
 ```
 
 The only dependency is [klauspost/compress](https://github.com/klauspost/compress). The port started on
