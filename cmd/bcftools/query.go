@@ -148,6 +148,12 @@ func mainQuery(args []string) int {
 		os.Exit(255)
 	}
 	var rec vcf.Record
+	// args->files->max_unpack: vcf_parse reads only the columns the format and the filter need (a gVCF block's
+	// INFO/END then does not extend it into a region unless END or an INFO tag is printed or tested).
+	rec.MaxUnpack = convertMaxUnpack(elems)
+	if filt != nil {
+		rec.MaxUnpack |= filt.MaxUnpack
+	}
 	var buf []byte
 	for src.next(&rec) {
 		var spass []bool
@@ -486,4 +492,26 @@ func sizeOf(t int) int {
 		return 8
 	}
 	return 1
+}
+
+// convertMaxUnpack is convert_max_unpack: what the format needs parsed. CHROM, POS, ID, REF, ALT, QUAL, TYPE and
+// SAMPLE need nothing beyond the alleles; END reads INFO/END; FILTER the FILTER column; INFO tags INFO; FORMAT tags
+// and GT the sample columns.
+func convertMaxUnpack(elems []fmtElem) int {
+	mu := vcf.UnStr
+	for _, e := range elems {
+		switch e.kind {
+		case "END", "END0", "INFO":
+			mu |= vcf.UnInfo
+		case "FILTER":
+			mu |= vcf.UnFlt
+		case "TAG", "UNDEF":
+			if e.isFmt {
+				mu |= vcf.UnFmt
+			} else {
+				mu |= vcf.UnInfo
+			}
+		}
+	}
+	return mu
 }

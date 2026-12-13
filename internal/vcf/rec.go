@@ -56,6 +56,9 @@ type Record struct {
 	Shared  []byte
 	Indiv   []byte
 	Errcode int
+	// MaxUnpack is bcf1_t.max_unpack: when set, ParseLine stops after the columns it names (UnStr: up to QUAL,
+	// UnFlt: FILTER, UnInfo: INFO), as vcf_parse does for bcftools query. Kept across Reset.
+	MaxUnpack int
 
 	unpacked bool
 	ID       string
@@ -278,6 +281,12 @@ func (r *Record) Unpack() {
 		p = p[ln:]
 	}
 	r.Flt = r.Flt[:0]
+	if len(p) == 0 { // parsed with MaxUnpack UnStr: the shared data ends after the alleles
+		r.offInfo = len(r.Shared)
+		r.Info = r.Info[:0]
+		r.Fmt = r.Fmt[:0]
+		return
+	}
 	if p[0]>>4 != 0 {
 		n, t, m = decSize(p)
 		p = p[m:]
@@ -320,8 +329,17 @@ func fmtSizedChars(d []byte, n, t int) string {
 
 // Reset clears a record for reuse.
 func (r *Record) Reset() {
-	*r = Record{Shared: r.Shared[:0], Indiv: r.Indiv[:0], Alleles: r.Alleles[:0], Flt: r.Flt[:0], Info: r.Info[:0], Fmt: r.Fmt[:0]}
+	*r = Record{Shared: r.Shared[:0], Indiv: r.Indiv[:0], Alleles: r.Alleles[:0], Flt: r.Flt[:0], Info: r.Info[:0], Fmt: r.Fmt[:0],
+		MaxUnpack: r.MaxUnpack}
 }
+
+// BCF_UN_* for MaxUnpack.
+const (
+	UnStr  = 1
+	UnFlt  = 2
+	UnInfo = 4
+	UnFmt  = 8
+)
 
 // Clone makes an independent copy (packed form).
 func (r *Record) Clone() *Record {

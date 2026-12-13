@@ -212,6 +212,12 @@ func (h *Header) ParseLine(line []byte, r *Record) error {
 	} else {
 		r.Qual = FloatMissing
 	}
+	mu := r.MaxUnpack
+	if mu != 0 && mu>>1 == 0 { // BCF_UN_STR: vcf_parse stops after QUAL
+		// get_rlen finds no INFO/END, SVLEN or FORMAT/LEN in what was parsed: rlen is REF's length (set above).
+		r.Shared = s
+		return nil
+	}
 	// FILTER
 	if _, _, ok := need(); !ok {
 		return fmt.Errorf("short")
@@ -225,6 +231,10 @@ func (h *Header) ParseLine(line []byte, r *Record) error {
 	} else {
 		s = encVint(s, nil, -1)
 	}
+	if mu != 0 && mu>>2 == 0 { // BCF_UN_FLT: as above, rlen is REF's length
+		r.Shared = s
+		return nil
+	}
 	// INFO
 	if _, _, ok := need(); !ok {
 		return fmt.Errorf("short")
@@ -237,6 +247,10 @@ func (h *Header) ParseLine(line []byte, r *Record) error {
 		}
 	}
 	r.Shared = s
+	if mu != 0 && mu>>3 == 0 { // no FORMAT: rlen still comes from INFO/END
+		r.Rlen = h.getRlen(r)
+		return nil
+	}
 	// FORMAT
 	if _, _, ok := need(); ok {
 		if err := h.parseFormat(line, b, e, r, chrom); err != nil {

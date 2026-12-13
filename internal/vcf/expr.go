@@ -17,6 +17,8 @@ type Filter struct {
 	root node
 	// per-sample result of the last Test (nil when the expression has no FORMAT terms)
 	SmplPass []bool
+	// MaxUnpack is filter_max_unpack: what the expression needs parsed (UnStr | UnFlt | UnInfo | UnFmt).
+	MaxUnpack int
 }
 
 type node interface{}
@@ -60,7 +62,7 @@ type value struct {
 }
 
 func NewFilter(h *Header, expr string) (*Filter, error) {
-	p := &parser{s: expr, h: h}
+	p := &parser{s: expr, h: h, mu: UnStr}
 	p.lex()
 	n, err := p.parseOr()
 	if err != nil {
@@ -69,7 +71,7 @@ func NewFilter(h *Header, expr string) (*Filter, error) {
 	if p.pos < len(p.toks) {
 		return nil, fmt.Errorf("Could not parse the expression: %s", expr)
 	}
-	return &Filter{h: h, root: n}, nil
+	return &Filter{h: h, root: n, MaxUnpack: p.mu}, nil
 }
 
 type tok struct {
@@ -81,6 +83,7 @@ type parser struct {
 	h    *Header
 	toks []tok
 	pos  int
+	mu   int // filter->max_unpack
 }
 
 func (p *parser) lex() {
@@ -243,6 +246,9 @@ func (p *parser) field(name string) (node, error) {
 	case "ID", "REF", "ALT", "CHROM", "FILTER", "%FILTER":
 		f.kind = strings.TrimPrefix(up, "%")
 		f.isStr = true
+		if f.kind == "FILTER" {
+			p.mu |= UnFlt
+		}
 		return f, nil
 	case "TYPE", "%TYPE":
 		f.kind = "TYPE"
@@ -253,6 +259,7 @@ func (p *parser) field(name string) (node, error) {
 		if f.id < 0 || p.h.IDInfo(f.id, HlFmt) == infoUndef {
 			return nil, fmt.Errorf("[filter.c:%d %s] Error: the tag \"FORMAT/GT\" is not defined in the VCF header", 2879, "filters_init1")
 		}
+		p.mu |= UnFmt
 		return f, nil
 	}
 	tag := base
@@ -279,12 +286,22 @@ func (p *parser) field(name string) (node, error) {
 	}
 	if (kind == "" || id < 0 || p.h.IDInfo(id, hl) == infoUndef) && (up == "AF" || up == "AC" || up == "AN" || up == "MAF" || up == "MAC") {
 		f.kind = "CALC_" + up
+		if up == "AC" || up == "AN" {
+			p.mu |= UnFmt
+		} else {
+			p.mu |= maxAcAnUnpack(p.h)
+		}
 		return f, nil
 	}
 	if kind == "" || id < 0 || p.h.IDInfo(id, hl) == infoUndef {
 		return nil, fmt.Errorf("No such tag in the header: %s", tag)
 	}
 	f.kind, f.id, f.tag = kind, id, tag
+	if kind == "FMT" {
+		p.mu |= UnFmt
+	} else {
+		p.mu |= UnInfo
+	}
 	t := TypeOf(p.h.IDInfo(id, hl))
 	f.isStr = t == HtStr
 	if t == HtFlag {
@@ -1076,4 +1093,15 @@ func calcAC(h *Header, r *Record) []int64 {
 		}
 	}
 	return ac
+}
+
+// maxAcAnUnpack is filter.c's max_ac_an_unpack: INFO when the header defines INFO/AC and INFO/AN, else FORMAT.
+func maxAcAnUnpack(h *Header) int {
+	for _, t := range []string{"AC", "AN"} {
+		id := h.ID(t)
+		if id < 0 || h.IDInfo(id, HlInfo) == infoUndef {
+			return UnFmt
+		}
+	}
+	return UnInfo
 }
