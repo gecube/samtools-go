@@ -222,7 +222,6 @@ func mainView(args []string) int {
 			ac = calcACs(h, &rec, true, true)
 		}
 		if subset && rec.Errcode&3 != 0 { // BCF_ERR_CTG_UNDEF|BCF_ERR_TAG_UNDEF
-			w.Close()
 			return fail("Undefined tags in the header, cannot proceed in the sample subset mode.\n")
 		}
 		if subset {
@@ -256,7 +255,7 @@ func mainView(args []string) int {
 			subsetFmt(&rec, nil)
 		}
 		if err := w.Write(&rec); err != nil {
-			w.Close()
+			// error() exits without closing the output: what htslib still buffers is lost.
 			fmt.Fprintf(os.Stderr, "[main_vcfview] Error: cannot write to (null)\n")
 			return 255
 		}
@@ -560,17 +559,9 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 			f.Data, f.N = all, w
 			continue
 		}
-		if f.N == 1 {
-			allMiss := true
-			for smp := 0; smp < r.NSample; smp++ {
-				d := f.Data[smp*f.Size():]
-				if !isMissingVal(f.Type, d) && !isVecEnd(f.Type, d) {
-					allMiss = false
-				}
-			}
-			if allMiss {
-				continue
-			}
+		if exp := map[int]int{vcf.VlA: nR - 1, vcf.VlR: nR, vcf.VlG: nG}[vl]; f.N == 1 && f.N != exp && !(vl == vcf.VlG && nR == 1) {
+			// one value per sample where several are expected: a missing value, left as it is
+			continue
 		}
 		if len(keepIdx(vl)) == 0 {
 			dropFmt[i] = true // no values left: the tag goes (bcf_update_format with n=0)
@@ -725,6 +716,9 @@ func calcACs(h *vcf.Header, r *vcf.Record, useInfo, useFmt bool) []int64 {
 			var nac int64
 			for i := 0; i < acf.Len; i++ {
 				v := vcf.GetInt(acf.Type, acf.Data, i)
+				if v == vcf.Int32Missing {
+					v = rawMiss(acf.Type) // bcf_calc_ac reads the raw typed value
+				}
 				ac[i+1] = v
 				nac += v
 			}
