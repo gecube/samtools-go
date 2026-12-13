@@ -142,6 +142,11 @@ func mainQuery(args []string) int {
 	if header {
 		bw.Write(queryHeader(h, elems, imap))
 	}
+	undefExit = func(msg string) {
+		bw.Flush()
+		fmt.Fprintln(os.Stderr, msg)
+		os.Exit(255)
+	}
 	var rec vcf.Record
 	var buf []byte
 	for src.next(&rec) {
@@ -232,14 +237,12 @@ func parseQueryFormat(h *vcf.Header, f string) ([]fmtElem, error) {
 				if isFmt {
 					hl = vcf.HlFmt
 				}
-				if (id < 0 || h.IDInfo(id, hl) == 15) && isFmt && h.NSamples() == 0 {
-					e.kind = "UNDEF"
+				if id < 0 || h.IDInfo(id, hl) == 15 {
+					// convert.c checks tags lazily: at the first record (INFO) or the first sample (FORMAT).
+					e.kind, e.tag, e.isFmt = "UNDEF", tag, isFmt
 					out = append(out, e)
 					i = j - 1
 					continue
-				}
-				if id < 0 || h.IDInfo(id, hl) == 15 {
-					return nil, fmt.Errorf("Error: no such tag defined in the VCF header: %s%s", map[bool]string{true: "FORMAT/", false: "INFO/"}[isFmt], tag)
 				}
 				e.kind, e.tag, e.id, e.isFmt = "TAG", tag, id, isFmt
 			}
@@ -305,7 +308,18 @@ func queryHeader(h *vcf.Header, elems []fmtElem, imap []int) []byte {
 	return b
 }
 
+var undefExit func(msg string)
+
 func formatQuery(b []byte, h *vcf.Header, r *vcf.Record, elems []fmtElem, imap []int, spass []bool) []byte {
+	for _, e := range elems {
+		if e.kind == "UNDEF" && !e.isFmt {
+			msg := "Error: no such tag defined in the VCF header: INFO/" + e.tag
+			if id := h.ID(e.tag); id >= 0 && h.IDInfo(id, vcf.HlFmt) != 15 {
+				msg += ". FORMAT fields must be enclosed in square brackets, e.g. \"[ %" + e.tag + "]\""
+			}
+			undefExit(msg)
+		}
+	}
 	r.Unpack()
 	i := 0
 	for i < len(elems) {
@@ -337,6 +351,9 @@ func fmtElemOut(b []byte, h *vcf.Header, r *vcf.Record, e fmtElem, s int) []byte
 	case "":
 		return append(b, e.lit...)
 	case "UNDEF":
+		if e.isFmt && s >= 0 {
+			undefExit("Error: no such tag defined in the VCF header: FORMAT/" + e.tag)
+		}
 		return append(b, '.')
 	case "CHROM":
 		return append(b, h.Ctgs[r.Rid]...)
