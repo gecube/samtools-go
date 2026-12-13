@@ -219,7 +219,7 @@ func strcasecmp(a, b string) int {
 	return len(a) - len(b)
 }
 
-// cmpRec is cmp_bcf_pos_ref_alt.
+// cmpRec is cmp_packed_bcf_pos_ref_alt_stable (with sort.SliceStable for the tie-breaker).
 func cmpRec(a, b *vcf.Record) int {
 	if a.Rid != b.Rid {
 		if a.Rid < b.Rid {
@@ -239,7 +239,7 @@ func cmpRec(a, b *vcf.Record) int {
 		if i >= b.NAllele {
 			return 1
 		}
-		if c := strcasecmp(a.Alleles[i], b.Alleles[i]); c != 0 {
+		if c := strings.Compare(a.Alleles[i], b.Alleles[i]); c != 0 { // the packed comparison is case-sensitive
 			return c
 		}
 	}
@@ -285,6 +285,10 @@ func mainSort(args []string) int {
 		}
 		if !ok {
 			break
+		}
+		if rec.Pos > 1<<31-1 || rec.Rlen > 1<<31-1 {
+			fmt.Fprintf(os.Stderr, "[E::bcf_write1] Data at %s:%d contains 64-bit values not representable in BCF. Please use VCF instead\n", h.Ctgs[rec.Rid], rec.Pos+1)
+			return fail("Error: failed to write\n")
 		}
 		if rec.Errcode != 0 {
 			// sort keeps records as BCF in memory: bcf_write refuses one with an unchecked error.
