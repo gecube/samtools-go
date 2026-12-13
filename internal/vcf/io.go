@@ -542,6 +542,10 @@ func (w *Writer) Write(r *Record) error {
 		Errorf("[E::bcf_write] Unchecked error (%d) at %s:%d", r.Errcode, w.hdr.Ctgs[r.Rid], r.Pos+1)
 		return fmt.Errorf("unchecked error")
 	}
+	if w.IsBCF && (r.Pos > 1<<31-1 || r.Rlen > 1<<31-1) {
+		Errorf("[E::bcf_write1] Data at %s:%d contains 64-bit values not representable in BCF. Please use VCF instead", w.hdr.Ctgs[r.Rid], r.Pos+1)
+		return fmt.Errorf("64-bit")
+	}
 	if w.IsBCF && r.NSample != w.hdr.NSamples() {
 		Errorf("[E::bcf_write] Broken VCF record, the number of columns at %s:%d does not match the number of samples (%d vs %d)", w.hdr.Ctgs[r.Rid], r.Pos+1, r.NSample, w.hdr.NSamples())
 		return fmt.Errorf("broken record")
