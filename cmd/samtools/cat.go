@@ -65,25 +65,41 @@ func (w *rawBGZFWriter) close() error {
 	return err
 }
 
-// rawTail returns the compressed bytes of in from the file offset next to
-// the end of the file.
-func rawTail(in *hts.Input, next int64) ([]byte, error) {
+// streamTail passes the compressed bytes of in from the file offset next to the end of the file to emit, a piece
+// at a time, holding back the last keep bytes, which it returns (all of them when the file has no more), with the
+// number of bytes after next. bam_cat reads the same way (BUF_SIZE pieces), so memory does not grow with the file.
+func streamTail(in *hts.Input, next int64, keep int, emit func([]byte) error) ([]byte, int64, error) {
 	f := in.File()
 	if f == nil {
-		return nil, errors.New("not a seekable file")
+		return nil, 0, errors.New("not a seekable file")
 	}
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if next >= fi.Size() {
-		return nil, nil
+	const piece = 1 << 20
+	work := make([]byte, keep+piece)
+	held := 0
+	off := next
+	for off < fi.Size() {
+		n, err := f.ReadAt(work[held:held+int(min(piece, fi.Size()-off))], off)
+		if err != nil && err != io.EOF {
+			return nil, 0, err
+		}
+		if n == 0 {
+			break
+		}
+		off += int64(n)
+		held += n
+		if held > keep {
+			if err := emit(work[:held-keep]); err != nil {
+				return nil, 0, err
+			}
+			copy(work, work[held-keep:held])
+			held = keep
+		}
 	}
-	buf := make([]byte, fi.Size()-next)
-	if _, err := f.ReadAt(buf, next); err != nil && err != io.EOF {
-		return nil, err
-	}
-	return buf, nil
+	return work[:held], off - next, nil
 }
 
 func catUsage() {
@@ -239,20 +255,16 @@ func bamCat(first *hts.Input, fns []string, h *hts.Header, outfn, cl string, noP
 				return err
 			}
 		}
-		raw, err := rawTail(in, next)
+		tail, total, err := streamTail(in, next, es, w.raw)
 		if err != nil {
 			return err
 		}
-		if len(raw) == 0 {
+		if total == 0 {
 			continue
 		}
-		if len(raw) < es {
+		if total < es {
 			fmt.Fprintf(os.Stderr, "[bam_cat] ERROR: truncated file?: '%s'.\n", fns[i])
 			return errors.New("truncated")
-		}
-		body, tail := raw[:len(raw)-es], raw[len(raw)-es:]
-		if err := w.raw(body); err != nil {
-			return err
 		}
 		isize := uint32(tail[es-4]) | uint32(tail[es-3])<<8 | uint32(tail[es-2])<<16 | uint32(tail[es-1])<<24
 		if tail[0] != 31 || tail[1] != 139 || isize != 0 {
@@ -361,12 +373,11 @@ func bamReheader(in *hts.Input, h *hts.Header, cl string, noPG bool) error {
 			return err
 		}
 	}
-	raw, err := rawTail(in, next)
-	if err != nil {
-		w.close()
-		return err
+	tail, _, err := streamTail(in, next, 0, w.raw)
+	if err == nil {
+		err = w.raw(tail)
 	}
-	if err := w.raw(raw); err != nil {
+	if err != nil {
 		w.close()
 		return err
 	}

@@ -8,8 +8,15 @@ import (
 	"strings"
 )
 
+// atExit runs before the process exits normally (the pprof build's profile writers).
+var atExit []func()
+
 func main() {
-	os.Exit(run(os.Args[1:]))
+	code := run(os.Args[1:])
+	for _, f := range atExit {
+		f()
+	}
+	os.Exit(code)
 }
 
 func run(args []string) int {

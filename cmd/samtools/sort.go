@@ -194,13 +194,23 @@ func itemCmp(order samOrder, natural bool) func(a, b sortItem) int {
 // chunks, each stably sorted (ks_radixsort / ks_mergesort) on its own
 // goroutine, then merged with ties going to the earlier chunk, so the result
 // is a stable sort. scratch is reused between blocks.
-func stableSort(items, scratch []sortItem, f func(a, b sortItem) int, nthreads int) ([]sortItem, []sortItem) {
+func stableSort(items, scratch []sortItem, f func(a, b sortItem) int, coord bool, nthreads int) ([]sortItem, []sortItem) {
 	nch := max(1, nthreads)
 	if len(items) < nch*64 {
 		nch = 1
 	}
+	if cap(scratch) < len(items) {
+		scratch = make([]sortItem, len(items))
+	}
+	chunkSort := func(c, tmp []sortItem) {
+		if coord {
+			radixSort(c, tmp)
+		} else {
+			slices.SortStableFunc(c, f)
+		}
+	}
 	if nch == 1 {
-		slices.SortStableFunc(items, f)
+		chunkSort(items, scratch)
 		return items, scratch
 	}
 	bounds := make([]int, nch+1)
@@ -210,17 +220,14 @@ func stableSort(items, scratch []sortItem, f func(a, b sortItem) int, nthreads i
 		n := rest / (nch - i)
 		bounds[i], bounds[i+1] = pos, pos+n
 		wg.Add(1)
-		go func(c []sortItem) {
+		go func(c, tmp []sortItem) {
 			defer wg.Done()
-			slices.SortStableFunc(c, f)
-		}(items[pos : pos+n])
+			chunkSort(c, tmp)
+		}(items[pos:pos+n], scratch[pos:pos+n])
 		pos += n
 		rest -= n
 	}
 	wg.Wait()
-	if cap(scratch) < len(items) {
-		scratch = make([]sortItem, len(items))
-	}
 	src, dst := items, scratch[:len(items)]
 	for len(bounds) > 2 {
 		var nb []int
@@ -360,7 +367,7 @@ func (sb *sortBlock) sorted(order samOrder, f func(a, b sortItem) int, nthreads 
 	for i := range sb.recs {
 		sb.items = append(sb.items, makeItem(&sb.recs[i], order))
 	}
-	out, other := stableSort(sb.items, sb.scratch, f, nthreads)
+	out, other := stableSort(sb.items, sb.scratch, f, order == orderCoordinate, nthreads)
 	sb.items, sb.scratch = out, other
 	return out
 }
@@ -691,6 +698,9 @@ func mainSort(args []string) int {
 	// heap reach twice the live data, so give it a soft limit near what
 	// the block needs.
 	debug.SetMemoryLimit(sb.limit + sb.limit/2 + 64<<20)
+	// The block is long-lived and most allocation is the block itself: collect when the heap has grown by a fifth,
+	// not doubled (GOGC=100), so the peak stays near samtools' (the block plus a little). GC costs about 1% here.
+	debug.SetGCPercent(20)
 	var rb hts.Record
 	for {
 		r := in.Read1(h, &rb)
@@ -1296,4 +1306,64 @@ func rgFromFilename(fn string) string {
 	}
 	j := strings.LastIndexByte(s[:l], '/') + 1
 	return s[j:l]
+}
+
+// radixSort is the coordinate order's ks_radixsort: a stable LSD radix sort on (tid, pos), a byte at a time from
+// pos's lowest, skipping the bytes all items share, through tmp (at least as long as items). The result is in items.
+func radixSort(items, tmp []sortItem) {
+	n := len(items)
+	if n < 64 {
+		slices.SortStableFunc(items, func(a, b sortItem) int {
+			if c := cmp.Compare(a.tid, b.tid); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.pos, b.pos)
+		})
+		return
+	}
+	src, dst := items, tmp[:n]
+	for d := 0; d < 12; d++ {
+		var cnt [256]int
+		if d < 8 {
+			sh := uint(8 * d)
+			for i := range src {
+				cnt[byte(src[i].pos>>sh)]++
+			}
+			if cnt[byte(src[0].pos>>sh)] == n {
+				continue
+			}
+			sum := 0
+			for i, c := range cnt {
+				cnt[i] = sum
+				sum += c
+			}
+			for i := range src {
+				k := byte(src[i].pos >> sh)
+				dst[cnt[k]] = src[i]
+				cnt[k]++
+			}
+		} else {
+			sh := uint(8 * (d - 8))
+			for i := range src {
+				cnt[byte(src[i].tid>>sh)]++
+			}
+			if cnt[byte(src[0].tid>>sh)] == n {
+				continue
+			}
+			sum := 0
+			for i, c := range cnt {
+				cnt[i] = sum
+				sum += c
+			}
+			for i := range src {
+				k := byte(src[i].tid >> sh)
+				dst[cnt[k]] = src[i]
+				cnt[k]++
+			}
+		}
+		src, dst = dst, src
+	}
+	if &src[0] != &items[0] {
+		copy(items, src)
+	}
 }

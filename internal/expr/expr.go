@@ -77,12 +77,33 @@ const maxRegex = 10
 
 // Filter is hts_filter_t.
 type Filter struct {
+	tmps []*Val // scratch values of the evaluation frames (hts_expr's stack variables), reused
+	ntmp int
+
 	str                 string
 	currRegex, maxRegex int
 	preg                [maxRegex]*ERE
 	depth               int
 
 	sym SymFunc
+}
+
+// tmp is a fresh value for one evaluation frame (HTS_EXPR_VAL_INIT), reusing an earlier frame's buffers; free
+// releases the most recent one.
+func (f *Filter) tmp() *Val {
+	if f.ntmp == len(f.tmps) {
+		f.tmps = append(f.tmps, new(Val))
+	}
+	v := f.tmps[f.ntmp]
+	f.ntmp++
+	f.resetVal(v)
+	return v
+}
+
+func (f *Filter) free() { f.ntmp-- }
+
+func (f *Filter) resetVal(v *Val) {
+	*v = Val{S: KStr{Data: v.S.Data[:0], C: v.S.C[:0]}}
 }
 
 // New is hts_filter_init; it never fails (errors show at evaluation).
@@ -245,14 +266,15 @@ func (f *Filter) funcExpr(str int, end *int, res *Val) int {
 				return -1
 			}
 			*end++
-			var val Val
-			if f.expression(f.ws(*end), end, &val) != 0 {
+			val := f.tmp()
+			defer f.free()
+			if f.expression(f.ws(*end), end, val) != 0 {
 				return -1
 			}
 			funcOK = 1
 			if !res.ExistsT() {
 				swap := res.S
-				*res = val
+				*res = *val
 				val.S = swap
 			}
 		}
@@ -303,8 +325,9 @@ func (f *Filter) funcExpr(str int, end *int, res *Val) int {
 				return -1
 			}
 			*end++
-			var val Val
-			if f.expression(f.ws(*end), end, &val) != 0 {
+			val := f.tmp()
+			defer f.free()
+			if f.expression(f.ws(*end), end, val) != 0 {
 				return -1
 			}
 			if !res.Exists() || !val.Exists() {
@@ -491,12 +514,13 @@ func (f *Filter) mulExpr(str int, end *int, res *Val) int {
 		return -1
 	}
 	str = *end
-	var val Val
+	val := f.tmp()
+	defer f.free()
 	for f.at(str) != 0 {
 		str = f.ws(str)
 		op := f.at(str)
 		if op == '*' || op == '/' || op == '%' {
-			if f.unaryExpr(str+1, end, &val) != 0 {
+			if f.unaryExpr(str+1, end, val) != 0 {
 				return -1
 			}
 			if !val.Exists() || !res.Exists() {
@@ -531,13 +555,14 @@ func (f *Filter) addExpr(str int, end *int, res *Val) int {
 		return -1
 	}
 	str = *end
-	var val Val
+	val := f.tmp()
+	defer f.free()
 	for f.at(str) != 0 {
 		str = f.ws(str)
 		undef := false
 		op := f.at(str)
 		if op == '+' || op == '-' {
-			if f.mulExpr(str+1, end, &val) != 0 {
+			if f.mulExpr(str+1, end, val) != 0 {
 				return -1
 			}
 			if !val.Exists() || !res.Exists() {
@@ -575,7 +600,8 @@ func (f *Filter) bitExpr(level int, str int, end *int, res *Val) int {
 	if sub(str, end, res) != 0 {
 		return -1
 	}
-	var val Val
+	val := f.tmp()
+	defer f.free()
 	undef := false
 	for {
 		s := f.ws(*end)
@@ -592,7 +618,7 @@ func (f *Filter) bitExpr(level int, str int, end *int, res *Val) int {
 		if !hit {
 			break
 		}
-		if sub(s+1, end, &val) != 0 {
+		if sub(s+1, end, val) != 0 {
 			return -1
 		}
 		if !val.Exists() || !res.Exists() {
@@ -656,7 +682,8 @@ func (f *Filter) cmpExpr(str int, end *int, res *Val) int {
 		return -1
 	}
 	s := f.ws(*end)
-	var val Val
+	val := f.tmp()
+	defer f.free()
 	err := 0
 	op := ""
 	switch {
@@ -670,11 +697,11 @@ func (f *Filter) cmpExpr(str int, end *int, res *Val) int {
 		op = "<"
 	}
 	if op != "" {
-		err = f.cmpExpr(s+len(op), end, &val)
+		err = f.cmpExpr(s+len(op), end, val)
 		if !res.Exists() || !val.Exists() {
 			res.Undef()
 		} else {
-			res.IsTrue = cmpStrNum(res, &val, op)
+			res.IsTrue = cmpStrNum(res, val, op)
 			res.D = b2f(res.IsTrue)
 			res.IsStr = false
 		}
@@ -696,12 +723,13 @@ func (f *Filter) eqExpr(str int, end *int, res *Val) int {
 	s := f.ws(*end)
 	err := 0
 	eqDone := false
-	var val Val
+	val := f.tmp()
+	defer f.free()
 	c0, c1 := f.at(s), f.at(s+1)
 	switch {
 	case c0 == '=' && c1 == '=':
 		eqDone = true
-		if err = f.eqExpr(s+2, end, &val); err != 0 {
+		if err = f.eqExpr(s+2, end, val); err != 0 {
 			res.IsTrue, res.D = false, 0
 		} else if !res.Exists() || !val.Exists() {
 			res.Undef()
@@ -716,7 +744,7 @@ func (f *Filter) eqExpr(str int, end *int, res *Val) int {
 		res.IsStr = false
 	case c0 == '!' && c1 == '=':
 		eqDone = true
-		if err = f.eqExpr(s+2, end, &val); err != 0 {
+		if err = f.eqExpr(s+2, end, val); err != 0 {
 			res.IsTrue, res.D = false, 0
 		} else if !res.Exists() || !val.Exists() {
 			res.Undef()
@@ -735,7 +763,7 @@ func (f *Filter) eqExpr(str int, end *int, res *Val) int {
 		res.IsStr = false
 	case (c0 == '=' || c0 == '!') && c1 == '~':
 		eqDone = true
-		err = f.eqExpr(s+2, end, &val)
+		err = f.eqExpr(s+2, end, val)
 		if !val.IsStr || !res.IsStr {
 			return -1
 		}
@@ -800,38 +828,40 @@ func (f *Filter) andExpr(str int, end *int, res *Val) int {
 	if f.eqExpr(str, end, res) != 0 {
 		return -1
 	}
+	val := f.tmp()
+	defer f.free()
 	for {
-		var val Val
+		f.resetVal(val)
 		s := f.ws(*end)
 		switch {
 		case f.at(s) == '&' && f.at(s+1) == '&':
-			if f.eqExpr(s+2, end, &val) != 0 {
+			if f.eqExpr(s+2, end, val) != 0 {
 				return -1
 			}
 			if !res.ExistsT() || !val.ExistsT() {
 				res.Undef()
 				res.D = 0
 			} else {
-				res.IsTrue = truthy(res) && truthy(&val)
+				res.IsTrue = truthy(res) && truthy(val)
 				res.D = b2f(res.IsTrue)
 				res.IsStr = false
 			}
 		case f.at(s) == '|' && f.at(s+1) == '|':
-			if f.eqExpr(s+2, end, &val) != 0 {
+			if f.eqExpr(s+2, end, val) != 0 {
 				return -1
 			}
 			switch {
 			case !res.ExistsT() && !val.ExistsT():
 				res.Undef()
 				res.D = 0
-			case !res.ExistsT() && !truthy(&val):
+			case !res.ExistsT() && !truthy(val):
 				res.Undef()
 				res.D = 0
 			case !val.ExistsT() && !truthy(res):
 				res.Undef()
 				res.D = 0
 			default:
-				res.IsTrue = truthy(res) || truthy(&val)
+				res.IsTrue = truthy(res) || truthy(val)
 				res.D = b2f(res.IsTrue)
 				res.IsStr = false
 			}

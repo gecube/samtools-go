@@ -3,7 +3,6 @@ package expr
 import (
 	"math"
 	"strconv"
-	"strings"
 )
 
 func isCSpace(c byte) bool { return c == ' ' || (c >= '\t' && c <= '\r') }
@@ -38,13 +37,24 @@ func Strtod(s string, pos int) (float64, int) {
 		}
 		return v
 	}
-	rest := strings.ToLower(s[min(i, len(s)):])
+	// Case-insensitive prefix (p is lower-case letters; c|0x20 lower-cases a letter and maps no other byte to one).
+	fold := func(p string) bool {
+		if len(s)-i < len(p) {
+			return false
+		}
+		for k := 0; k < len(p); k++ {
+			if s[i+k]|0x20 != p[k] {
+				return false
+			}
+		}
+		return true
+	}
 	switch {
-	case strings.HasPrefix(rest, "infinity"):
+	case fold("infinity"):
 		return sign(math.Inf(1)), i + 8
-	case strings.HasPrefix(rest, "inf"):
+	case fold("inf"):
 		return sign(math.Inf(1)), i + 3
-	case strings.HasPrefix(rest, "nan"):
+	case fold("nan"):
 		j := i + 3
 		if at(j) == '(' {
 			k := j + 1

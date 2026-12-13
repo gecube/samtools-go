@@ -76,17 +76,40 @@ func rawBlock(r *bufio.Reader, base int64) (raw []byte, eof bool, err error) {
 
 // inflater decodes BGZF blocks; one per goroutine.
 type inflater struct {
-	fr  io.ReadCloser
+	z   *Inflater
+	fr  io.ReadCloser // klauspost's decoder, for tests that compare with it
 	src bytes.Reader
 }
 
 func newInflater() *inflater {
-	return &inflater{fr: flate.NewReader(nil)}
+	return &inflater{z: new(Inflater)}
 }
 
+func newBufReader(r io.Reader) *bufio.Reader { return bufio.NewReaderSize(r, bgzfReadBuffer) }
+
 // inflate is inflate_block / bgzf_uncompress: raw deflate into at most 64
-// KiB, then the CRC32 check. ISIZE is not checked.
+// KiB (inflate.go), then the CRC32 check. ISIZE is not checked.
 func (z *inflater) inflate(raw []byte, base int64) ([]byte, error) {
+	payload := raw[bgzfHeaderLen : len(raw)-bgzfFooterLen]
+	crc := binary.LittleEndian.Uint32(raw[len(raw)-8:])
+	out := blockPool.Get().([]byte)
+	n, err := z.z.Inflate(out[:bgzfMaxBlock], payload)
+	if err != nil {
+		blockPool.Put(out)
+		return nil, fmt.Errorf("%w at offset %d: %v", errBGZFInflate, base, err)
+	}
+	if crc32.ChecksumIEEE(out[:n]) != crc {
+		blockPool.Put(out)
+		return nil, fmt.Errorf("%w at offset %d", errBGZFCRC, base)
+	}
+	return out[:n], nil
+}
+
+// inflateKlauspost is inflate with klauspost's decoder (the reference the tests compare inflate.go with).
+func (z *inflater) inflateKlauspost(raw []byte, base int64) ([]byte, error) {
+	if z.fr == nil {
+		z.fr = flate.NewReader(nil)
+	}
 	payload := raw[bgzfHeaderLen : len(raw)-bgzfFooterLen]
 	crc := binary.LittleEndian.Uint32(raw[len(raw)-8:])
 	z.src.Reset(payload)
@@ -461,11 +484,13 @@ func (d *deflater) block(data []byte) []byte {
 
 // NewBGZFWriter writes BGZF to w. level -1 is the default, 0 stores, 1..9
 // compress. htslib's default is libdeflate level 7 (its map of zlib level
-// 6); klauspost level 7 gives the closest size (66.4% vs 66.2% on
-// synth/big.bam) at about level 6's speed.
+// 6). The default here is klauspost level 6: on aligner-like BAM data it is
+// about 2x faster than libdeflate 7 for output about 2% larger, while
+// klauspost 7 (lazy matching) is 3x slower than its level 6 for 0.1% less
+// (spec/perf.tsv; PERFORMANCE.md in hts-conformance).
 func NewBGZFWriter(w io.Writer, level, workers int) *BGZFWriter {
 	if level < 0 || level > 9 {
-		level = 7
+		level = 6
 	}
 	z := &BGZFWriter{w: w, level: level, workers: max(workers, 0), buf: make([]byte, 0, bgzfBlockData)}
 	if z.workers == 0 {
@@ -592,7 +617,7 @@ type Deflater = deflater
 // NewDeflater returns a compressor for level (as NewBGZFWriter's).
 func NewDeflater(level int) *Deflater {
 	if level < 0 || level > 9 {
-		level = 7
+		level = 6
 	}
 	return newDeflater(level)
 }
