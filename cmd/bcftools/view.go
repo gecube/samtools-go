@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -485,11 +486,29 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 		keptInfo = append(keptInfo, f)
 	}
 	r.Info = keptInfo
+	laaMap, lrOrig, err := remapLAA(h, r, mp)
+	if err != nil {
+		return err
+	}
 	dropFmt := map[int]bool{}
 	for i := range r.Fmt {
 		f := &r.Fmt[i]
 		info := h.IDInfo(f.ID, vcf.HlFmt)
 		if f.N == 0 || f.Type == vcf.BtNull {
+			continue
+		}
+		if vl := vcf.LengthOf(info); vl == vcf.VlLA || vl == vcf.VlLR || vl == vcf.VlLG {
+			if vcf.TypeOf(info) == vcf.HtFlag {
+				continue
+			}
+			if laaMap == nil {
+				vcf.Errorf("[E::bcf_remove_allele_set] No LAA data at %s:%d; required by FORMAT/%s with Number=%s",
+					h.Ctgs[r.Rid], r.Pos+1, h.IDs[f.ID], map[int]string{vcf.VlLA: "LA", vcf.VlLR: "LR", vcf.VlLG: "LG"}[vl])
+				return fmt.Errorf("no LAA")
+			}
+			if err := removeLocal(h, r, f, vl, nR, laaMap, lrOrig); err != nil {
+				return err
+			}
 			continue
 		}
 		if h.IDs[f.ID] == "GT" {
@@ -516,7 +535,12 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 		if vl != vcf.VlA && vl != vcf.VlR && vl != vcf.VlG {
 			continue
 		}
+		card := map[int]string{vcf.VlA: "A", vcf.VlR: "R", vcf.VlG: "G"}[vl]
 		if vcf.TypeOf(info) == vcf.HtStr {
+			// bcf_remove_allele_set's count checks, per sample, before anything is changed
+			if err := checkStrCounts(h, r, f, vl, nR, nG, card); err != nil {
+				return err
+			}
 			// comma-separated values per sample
 			sz := f.Size()
 			var per [][]byte
@@ -559,9 +583,33 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 			f.Data, f.N = all, w
 			continue
 		}
-		if exp := map[int]int{vcf.VlA: nR - 1, vcf.VlR: nR, vcf.VlG: nG}[vl]; f.N == 1 && f.N != exp && !(vl == vcf.VlG && nR == 1) {
-			// one value per sample where several are expected: a missing value, left as it is
-			continue
+		nori := f.N
+		if nori == 1 && !(vl == vcf.VlA && nori == nR-1) { // all values may be missing - check
+			all := true
+			for smp := 0; smp < r.NSample; smp++ {
+				if !isMissingVal(f.Type, f.Data[smp*sizeOf(f.Type):]) {
+					all = false
+					break
+				}
+			}
+			if all {
+				continue
+			}
+		}
+		if vl == vcf.VlA || vl == vcf.VlR || vl == vcf.VlG && nori == nR {
+			if vl == vcf.VlA && nori != nR-1 || vl == vcf.VlR && nori != nR {
+				exp := nR
+				if vl == vcf.VlA {
+					exp = nR - 1
+				}
+				vcf.Errorf("[E::bcf_remove_allele_set] Unexpected number of values in FORMAT/%s at %s:%d; expected Number=%s=%d, but found %d",
+					h.IDs[f.ID], h.Ctgs[r.Rid], r.Pos+1, card, exp, nori)
+				return fmt.Errorf("count")
+			}
+		} else if nori != nG {
+			vcf.Errorf("[E::bcf_remove_allele_set] Unexpected number of values in FORMAT/%s at %s:%d; expected Number=G=%d, but found %d",
+				h.IDs[f.ID], h.Ctgs[r.Rid], r.Pos+1, nG, nori)
+			return fmt.Errorf("count")
 		}
 		if len(keepIdx(vl)) == 0 {
 			dropFmt[i] = true // no values left: the tag goes (bcf_update_format with n=0)
@@ -823,4 +871,328 @@ func vecEndBytes(t int) []byte {
 		return []byte{0x02, 0x00, 0x80, 0x7f}
 	}
 	return []byte{0}
+}
+
+// remapLAA is the "Do we have local alleles?" part of bcf_remove_allele_set: FORMAT/LAA values are renumbered
+// with mp (old allele -> new, -1 when removed), removed ones dropped, and per sample a map from the old local
+// index (0 = REF) to the new one (-1 = gone) is returned with the number of local alleles before (lr_orig).
+func remapLAA(h *vcf.Header, r *vcf.Record, mp []int) ([][]int, []int, error) {
+	id := h.ID("LAA")
+	if id < 0 || h.IDInfo(id, vcf.HlFmt) == 15 {
+		return nil, nil, nil // -1: not in the header
+	}
+	var f *vcf.FmtField
+	for i := range r.Fmt {
+		if r.Fmt[i].ID == id {
+			f = &r.Fmt[i]
+		}
+	}
+	if f == nil || f.N == 0 || f.Type == vcf.BtNull {
+		return nil, nil, nil // -3: not in this record
+	}
+	if vcf.TypeOf(h.IDInfo(id, vcf.HlFmt)) != vcf.HtInt || f.Type == vcf.BtFloat || f.Type == vcf.BtChar {
+		return nil, nil, fmt.Errorf("LAA type") // bcf_get_format_int32: -2
+	}
+	nR := len(mp)
+	nv := f.N
+	laa := make([]int32, r.NSample*nv)
+	for k := range laa {
+		laa[k] = int32(vcf.GetInt(f.Type, f.Data, k))
+	}
+	laaMap := make([][]int, r.NSample)
+	lrOrig := make([]int, r.NSample)
+	maxK, changed := 0, false
+	for i := 0; i < r.NSample; i++ {
+		sl := laa[i*nv : (i+1)*nv]
+		m := make([]int, nv+1)
+		j, k := 0, 0
+		for ; j < nv; j++ {
+			if sl[j] == vcf.Int32VecEnd || sl[j] == vcf.Int32Missing {
+				break
+			}
+			allele := 0
+			if sl[j] > 0 && int(sl[j]) < nR {
+				allele = int(sl[j])
+			}
+			if allele == 0 || mp[allele] < 0 {
+				m[j+1] = -1
+				changed = true
+				continue
+			}
+			if allele != mp[allele] {
+				changed = true
+			}
+			sl[k] = int32(mp[allele])
+			k++
+			m[j+1] = k
+		}
+		lrOrig[i] = j + 1
+		if maxK < k {
+			maxK = k
+		}
+		for ; j < nv; j++ {
+			m[j+1] = -1
+		}
+		for ; k < nv; k++ {
+			if k > 0 {
+				sl[k] = vcf.Int32VecEnd
+			} else {
+				sl[k] = vcf.Int32Missing
+			}
+		}
+		laaMap[i] = m
+	}
+	if changed {
+		n := nv
+		if maxK < nv {
+			if maxK > 0 {
+				for i := 1; i < r.NSample; i++ {
+					copy(laa[i*maxK:i*maxK+maxK], laa[i*nv:i*nv+maxK])
+				}
+				n = maxK
+			} else {
+				// No values left: MISSING keeps the tag (and so LAD, LPL) in place.
+				for i := 0; i < r.NSample; i++ {
+					laa[i] = vcf.Int32Missing
+				}
+				n = 1
+			}
+		}
+		f.Data, f.Type = encInts(laa[:r.NSample*n])
+		f.N = n
+	}
+	return laaMap, lrOrig, nil
+}
+
+// removeLocal is bcf_remove_allele_set for FORMAT Number=LA, LR and LG: each sample's values follow its own
+// LAA map; the width stays (nnew = nori), shorter samples are padded with vector ends.
+func removeLocal(h *vcf.Header, r *vcf.Record, f *vcf.FmtField, vl, nRori int, laaMap [][]int, lrOrig []int) error {
+	inc := 0
+	if vl == vcf.VlLA {
+		inc = 1
+	}
+	if f.Type == vcf.BtChar {
+		size := f.N
+		var out []byte
+		for j := 0; j < r.NSample; j++ {
+			d := f.Data[j*size : (j+1)*size]
+			if n := bytes.IndexByte(d, 0); n >= 0 {
+				d = d[:n]
+			}
+			sm := laaMap[j]
+			missing := len(d) > 0 && d[0] == '.'
+			parts := strings.Split(string(d), ",")
+			if len(d) == 0 {
+				parts = nil
+			}
+			var kept []string
+			if vl != vcf.VlLG {
+				nexp := lrOrig[j] - inc
+				ks := 0
+				for ; ks < nexp && ks < len(parts); ks++ {
+					if sm[ks+inc] < 0 {
+						continue
+					}
+					kept = append(kept, parts[ks])
+				}
+				if ks != nexp && !(ks == 1 && missing) {
+					vcf.Errorf("[E::bcf_remove_allele_set] Unexpected number of values in FORMAT/%s at %s:%d; expected Number=%s=%d, but found %d",
+						h.IDs[f.ID], h.Ctgs[r.Rid], r.Pos+1, map[int]string{vcf.VlLA: "LA", vcf.VlLR: "LR"}[vl], nexp, ks)
+					return fmt.Errorf("local count")
+				}
+			} else {
+				sR := lrOrig[j]
+				sG := sR * (sR + 1) / 2
+				nexp := len(parts)
+				if nexp != sG && nexp != sR && !(nexp == 1 && missing) {
+					vcf.Errorf("[E::bcf_remove_allele_set] Unexpected number of values in FORMAT/%s at %s:%d; expected Number=LG=%d(diploid) or %d(haploid), but found %d",
+						h.IDs[f.ID], h.Ctgs[r.Rid], r.Pos+1, sG, sR, nexp)
+					return fmt.Errorf("local count")
+				}
+				switch {
+				case nexp == 1 && missing:
+					kept = []string{"."}
+				case nexp == sG:
+					k := 0
+					for ia := 0; ia < sR; ia++ {
+						for ib := 0; ib <= ia; ib++ {
+							if sm[ia] >= 0 && sm[ib] >= 0 {
+								kept = append(kept, parts[k])
+							}
+							k++
+						}
+					}
+				default:
+					ks := 0
+					for ; ks < sR && ks < len(parts); ks++ {
+						if sm[ks] >= 0 {
+							kept = append(kept, parts[ks])
+						}
+					}
+					if ks != nRori { // as in htslib: compared with the record's allele count
+						vcf.Errorf("[E::bcf_remove_allele_set] Unexpected number of values in FORMAT/%s at %s:%d; expected Number=LG=%d(haploid), but found %d",
+							h.IDs[f.ID], h.Ctgs[r.Rid], r.Pos+1, nRori, ks)
+						return fmt.Errorf("local count")
+					}
+				}
+			}
+			ns := []byte(strings.Join(kept, ","))
+			if len(ns) == 0 && vl != vcf.VlLG {
+				ns = []byte(".")
+			}
+			if len(ns) > size {
+				ns = ns[:size]
+			}
+			out = append(out, ns...)
+			for k := len(ns); k < size; k++ {
+				out = append(out, 0)
+			}
+		}
+		f.Data = out
+		return nil
+	}
+	el := sizeOf(f.Type)
+	nori := f.N
+	// all samples a single missing value: left as it is
+	if nori == 1 {
+		all := true
+		for j := 0; j < r.NSample; j++ {
+			if !isMissingVal(f.Type, f.Data[j*el:]) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return nil
+		}
+	}
+	src := func(j, k int) []byte { return f.Data[(j*nori+k)*el : (j*nori+k+1)*el] }
+	var out []byte
+	missing := missingBytes(f.Type)
+	for j := 0; j < r.NSample; j++ {
+		sm := laaMap[j]
+		var row []byte
+		kd := 0
+		if vl != vcf.VlLG {
+			sn := lrOrig[j] - inc
+			if sn > nori {
+				sn = nori
+			}
+			for ks := 0; ks < sn; ks++ {
+				if isVecEnd(f.Type, src(j, ks)) {
+					break
+				}
+				if sm[ks+inc] < 0 {
+					continue
+				}
+				row = append(row, src(j, ks)...)
+				kd++
+			}
+			if kd == 0 {
+				row = append(row, missing...)
+				kd++
+			}
+		} else {
+			sR := lrOrig[j]
+			sG := sR * (sR + 1) / 2
+			nset := 0
+			for ks := 0; ks < sG && ks < nori; ks++ {
+				if isVecEnd(f.Type, src(j, ks)) {
+					break
+				}
+				nset++
+			}
+			if nset == sR { // haploid
+				for ks := 0; ks < sR && ks < nori; ks++ {
+					if sm[ks] < 0 {
+						continue
+					}
+					row = append(row, src(j, ks)...)
+					kd++
+				}
+			} else {
+				ks := -1
+			outer:
+				for ia := 0; ia < sR; ia++ {
+					for ib := 0; ib <= ia; ib++ {
+						ks++
+						if ks >= nori || isVecEnd(f.Type, src(j, ks)) {
+							break outer
+						}
+						if sm[ia] < 0 || sm[ib] < 0 {
+							continue
+						}
+						row = append(row, src(j, ks)...)
+						kd++
+					}
+				}
+			}
+		}
+		for ; kd < nori; kd++ {
+			row = append(row, vecEndBytes(f.Type)...)
+		}
+		out = append(out, row...)
+	}
+	f.Data = out
+	if f.Type != vcf.BtFloat {
+		vals := make([]int32, r.NSample*nori)
+		for k := range vals {
+			vals[k] = int32(vcf.GetInt(f.Type, f.Data, k))
+		}
+		f.Data, f.Type = encInts(vals)
+	}
+	return nil
+}
+
+func missingBytes(t int) []byte {
+	switch t {
+	case vcf.BtInt8:
+		return []byte{0x80}
+	case vcf.BtInt16:
+		return []byte{0x00, 0x80}
+	case vcf.BtInt32:
+		return []byte{0x00, 0x00, 0x00, 0x80}
+	case vcf.BtFloat:
+		return []byte{0x01, 0x00, 0x80, 0x7f}
+	}
+	return []byte{'.'}
+}
+
+// checkStrCounts is the count check of bcf_remove_allele_set for a Number=A/R/G string: the values each sample
+// has, against what the record's alleles need (a single "." is a missing value).
+func checkStrCounts(h *vcf.Header, r *vcf.Record, f *vcf.FmtField, vl, nR, nG int, card string) error {
+	size := f.N
+	for j := 0; j < r.NSample; j++ {
+		d := f.Data[j*size : (j+1)*size]
+		if n := bytes.IndexByte(d, 0); n >= 0 {
+			d = d[:n]
+		}
+		missing := len(d) > 0 && d[0] == '.'
+		ntok := 0
+		if len(d) > 0 {
+			ntok = bytes.Count(d, []byte{','}) + 1
+		}
+		if vl == vcf.VlA || vl == vcf.VlR {
+			nexp := nR
+			if vl == vcf.VlA {
+				nexp = nR - 1
+			}
+			ks := ntok
+			if ks > nexp {
+				ks = nexp
+			}
+			if ks != nexp && !(ks == 1 && missing) {
+				vcf.Errorf("[E::bcf_remove_allele_set] Unexpected number of values in FORMAT/%s at %s:%d; expected Number=%s=%d, but found %d",
+					h.IDs[f.ID], h.Ctgs[r.Rid], r.Pos+1, card, nexp, ks)
+				return fmt.Errorf("count")
+			}
+			continue
+		}
+		if ntok != nG && ntok != nR && !(ntok == 1 && missing) {
+			vcf.Errorf("[E::bcf_remove_allele_set] Unexpected number of values in FORMAT/%s at %s:%d; expected Number=G=%d(diploid) or %d(haploid), but found %d",
+				h.IDs[f.ID], h.Ctgs[r.Rid], r.Pos+1, nG, nR, ntok)
+			return fmt.Errorf("count")
+		}
+	}
+	return nil
 }
