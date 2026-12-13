@@ -6,8 +6,10 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gecube/samtools-go/internal/vcf"
@@ -42,6 +44,18 @@ func run(args []string) int {
 }
 
 // fail is bcftools' error(): message and exit status 255.
+// abortC is a failed C assert(): its message, then death by SIGABRT (wait status 134 in a shell), as bcftools
+// dies. Go's own crash report for the signal goes to /dev/null.
+func abortC(msg string) {
+	fmt.Fprintln(os.Stderr, msg)
+	debug.SetTraceback("crash")
+	if f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0); err == nil {
+		syscall.Dup2(int(f.Fd()), 2)
+	}
+	syscall.Kill(os.Getpid(), syscall.SIGABRT)
+	select {}
+}
+
 func fail(format string, a ...any) int {
 	fmt.Fprintf(os.Stderr, format, a...)
 	return 255

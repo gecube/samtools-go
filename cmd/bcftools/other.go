@@ -286,14 +286,13 @@ func mainSort(args []string) int {
 		if !ok {
 			break
 		}
-		if rec.Pos > 1<<31-1 || rec.Rlen > 1<<31-1 {
-			fmt.Fprintf(os.Stderr, "[E::bcf_write1] Data at %s:%d contains 64-bit values not representable in BCF. Please use VCF instead\n", h.Ctgs[rec.Rid], rec.Pos+1)
-			return fail("Error: failed to write\n")
-		}
 		if rec.Errcode != 0 {
-			// sort keeps records as BCF in memory: bcf_write refuses one with an unchecked error.
-			fmt.Fprintf(os.Stderr, "[E::bcf_write] Unchecked error (%d) at %s:%d\n", rec.Errcode, h.Ctgs[rec.Rid], rec.Pos+1)
-			return fail("Error: failed to write\n")
+			return fail("Error encountered while parsing the input at %s:%d\n", h.Ctgs[rec.Rid], rec.Pos+1)
+		}
+		if rec.Pos >= 1<<31-1 {
+			// vcf_parse marks such a record (unpacked |= BCF_IS_64BIT), and buf_push's check that the record is
+			// unpacked to BCF_UN_STR only fails: bcftools 1.25 aborts (bcftools#2043, fixed in develop).
+			abortC("Assertion failed: (rec->unpacked==BCF_UN_STR && !rec->d.flt && !rec->d.info && !rec->d.fmt && !rec->d.var), function buf_push, file vcfsort.c, line 477.")
 		}
 		recs = append(recs, rec.Clone())
 	}
