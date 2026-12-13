@@ -286,6 +286,11 @@ func mainSort(args []string) int {
 		if !ok {
 			break
 		}
+		if rec.Errcode != 0 {
+			// sort keeps records as BCF in memory: bcf_write refuses one with an unchecked error.
+			fmt.Fprintf(os.Stderr, "[E::bcf_write] Unchecked error (%d) at %s:%d\n", rec.Errcode, h.Ctgs[rec.Rid], rec.Pos+1)
+			return fail("Error: failed to write\n")
+		}
 		recs = append(recs, rec.Clone())
 	}
 	sort.SliceStable(recs, func(i, j int) bool { return cmpRec(recs[i], recs[j]) < 0 })
@@ -622,12 +627,9 @@ func mainFilter(args []string) int {
 		}
 	}
 	if err := w.Close(); err != nil {
-		return 1
+		return 255
 	}
-	if src.err != nil {
-		return fail("Error: VCF parse error\n")
-	}
-	return 0
+	return src.finish(false)
 }
 
 // setGenotypes is vcffilter.c set_genotypes.

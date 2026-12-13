@@ -250,16 +250,16 @@ func mainView(args []string) int {
 		}
 		if err := w.Write(&rec); err != nil {
 			w.Close()
-			return 1
+			fmt.Fprintf(os.Stderr, "[main_vcfview] Error: cannot write to (null)\n")
+			return 255
 		}
 	}
 	cerr := w.Close()
-	if src.err != nil {
-		fmt.Fprintf(os.Stderr, "Error: VCF parse error\n")
-		return 1
+	if c := src.finish(true); c != 0 {
+		return c
 	}
 	if cerr != nil {
-		return 1
+		return 255
 	}
 	return 0
 }
@@ -424,6 +424,7 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 		return k
 	}
 	r.Alleles = al
+	dropInfo := map[int]bool{}
 	for i := range r.Info {
 		f := &r.Info[i]
 		info := h.IDInfo(f.Key, vcf.HlInfo)
@@ -450,7 +451,7 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 			ns := strings.Join(keep, ",")
 			f.Type, f.Len, f.Data = vcf.BtChar, len(ns), []byte(ns)
 			if len(ns) == 0 {
-				f.Type = vcf.BtChar
+				dropInfo[i] = true
 			}
 			continue
 		}
@@ -465,19 +466,26 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 			return fmt.Errorf("bad length")
 		}
 		f.Data, f.Type, f.Len = pickVals(f.Type, f.Data, keepIdx(vl), 1)
+		if f.Len == 0 {
+			dropInfo[i] = true
+		}
 	}
 	// A tag left with no values is removed (bcf_update_info/format with n=0).
 	keptInfo := r.Info[:0]
-	for _, f := range r.Info {
-		if f.Len == 0 && f.Type != vcf.BtNull {
+	for i, f := range r.Info {
+		if dropInfo[i] {
 			continue
 		}
 		keptInfo = append(keptInfo, f)
 	}
 	r.Info = keptInfo
+	dropFmt := map[int]bool{}
 	for i := range r.Fmt {
 		f := &r.Fmt[i]
 		info := h.IDInfo(f.ID, vcf.HlFmt)
+		if f.N == 0 || f.Type == vcf.BtNull {
+			continue
+		}
 		if h.IDs[f.ID] == "GT" {
 			// renumber alleles
 			d := make([]int32, r.NSample*f.N)
@@ -503,22 +511,101 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 			continue
 		}
 		if vcf.TypeOf(info) == vcf.HtStr {
+			// comma-separated values per sample
+			sz := f.Size()
+			var per [][]byte
+			w := 0
+			for smp := 0; smp < r.NSample; smp++ {
+				d := f.Data[smp*sz : (smp+1)*sz]
+				str := string(vcf.FmtArray(nil, f.N, f.Type, d))
+				if f.N == 0 {
+					str = ""
+				}
+				parts := strings.Split(str, ",")
+				var keep []int
+				if vl == vcf.VlG && len(parts) == nR && nR != nG {
+					keep = keepIdx(vcf.VlR)
+				} else {
+					keep = keepIdx(vl)
+				}
+				var kept []string
+				for _, k := range keep {
+					if k < len(parts) {
+						kept = append(kept, parts[k])
+					}
+				}
+				if len(parts) == 1 && parts[0] == "." {
+					kept = []string{"."}
+				}
+				ns := []byte(strings.Join(kept, ","))
+				per = append(per, ns)
+				if len(ns) > w {
+					w = len(ns)
+				}
+			}
+			var all []byte
+			for _, ns := range per {
+				all = append(all, ns...)
+				for k := len(ns); k < w; k++ {
+					all = append(all, 0)
+				}
+			}
+			f.Data, f.N = all, w
 			continue
 		}
-		var keep []int
-		if vl == vcf.VlG && f.N != nG && f.N == nR {
-			// haploid G: as R
-			keep = keepIdx(vcf.VlR)
-		} else {
-			keep = keepIdx(vl)
+		if f.N == 1 {
+			allMiss := true
+			for smp := 0; smp < r.NSample; smp++ {
+				d := f.Data[smp*f.Size():]
+				if !isMissingVal(f.Type, d) && !isVecEnd(f.Type, d) {
+					allMiss = false
+				}
+			}
+			if allMiss {
+				continue
+			}
+		}
+		if len(keepIdx(vl)) == 0 {
+			dropFmt[i] = true // no values left: the tag goes (bcf_update_format with n=0)
+			continue
 		}
 		sz := f.Size()
+		el := sizeOf(f.Type)
+		// Per sample: the values up to the vector end; Number=G by ploidy (nR values: haploid).
+		var per [][]byte
+		newN := 0
+		for smp := 0; smp < r.NSample; smp++ {
+			d := f.Data[smp*sz : (smp+1)*sz]
+			cnt := 0
+			for cnt < f.N && !isVecEnd(f.Type, d[cnt*el:]) {
+				cnt++
+			}
+			var keep []int
+			switch {
+			case vl == vcf.VlG && cnt == nR && nR != nG:
+				keep = keepIdx(vcf.VlR)
+			case cnt == 1 && isMissingVal(f.Type, d):
+				keep = []int{0}
+			default:
+				keep = keepIdx(vl)
+			}
+			var nd []byte
+			for _, k := range keep {
+				if k < cnt {
+					nd = append(nd, d[k*el:(k+1)*el]...)
+				}
+			}
+			per = append(per, nd)
+			if len(nd)/el > newN {
+				newN = len(nd) / el
+			}
+		}
 		var all []byte
-		newN := len(keep)
-		for s := 0; s < r.NSample; s++ {
-			d := f.Data[s*sz : (s+1)*sz]
-			nd, _, _ := pickVals(f.Type, d, keep, 0)
+		for _, nd := range per {
 			all = append(all, nd...)
+			for k := len(nd) / el; k < newN; k++ {
+				all = append(all, vecEndBytes(f.Type)...)
+			}
 		}
 		f.Data, f.N = all, newN
 		if f.Type != vcf.BtFloat {
@@ -532,8 +619,8 @@ func removeAlleles(h *vcf.Header, r *vcf.Record, rm []bool) error {
 	}
 	_ = nRn
 	keptFmt := r.Fmt[:0]
-	for _, f := range r.Fmt {
-		if f.N == 0 {
+	for i, f := range r.Fmt {
+		if dropFmt[i] {
 			continue
 		}
 		keptFmt = append(keptFmt, f)
@@ -704,4 +791,35 @@ func updateInfoInt(h *vcf.Header, r *vcf.Record, tag string, vals []int32) {
 		r.Info = append(r.Info, f)
 	}
 	r.Repack()
+}
+
+func isVecEnd(t int, d []byte) bool {
+	switch t {
+	case vcf.BtFloat:
+		return vcf.GetFloatBits(d, 0) == vcf.FloatVecEnd
+	case vcf.BtChar:
+		return d[0] == 0
+	}
+	return vcf.GetInt(t, d, 0) == vcf.Int32VecEnd
+}
+
+func isMissingVal(t int, d []byte) bool {
+	if t == vcf.BtFloat {
+		return vcf.GetFloatBits(d, 0) == vcf.FloatMissing
+	}
+	return vcf.GetInt(t, d, 0) == vcf.Int32Missing
+}
+
+func vecEndBytes(t int) []byte {
+	switch t {
+	case vcf.BtInt8:
+		return []byte{0x81}
+	case vcf.BtInt16:
+		return []byte{0x01, 0x80}
+	case vcf.BtInt32:
+		return []byte{0x01, 0x00, 0x00, 0x80}
+	case vcf.BtFloat:
+		return []byte{0x02, 0x00, 0x80, 0x7f}
+	}
+	return []byte{0}
 }

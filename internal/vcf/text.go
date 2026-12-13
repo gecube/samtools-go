@@ -436,9 +436,9 @@ func (h *Header) parseFormat(line []byte, b, e int, r *Record, chrom string) err
 	}
 	q := e // end of the FORMAT column
 	if q >= len(line) {
+		// vcf_parse_format_empty1 flags it and the parse succeeds; bcf_write refuses the record.
 		r.Errcode |= errNcols
-		Errorf("[E::vcf_parse_format_empty1] FORMAT column with no sample columns starting at %s:%d", chrom, r.Pos+1)
-		return fmt.Errorf("ncols")
+		return nil
 	}
 	r.NFmt = 0
 	if e-b == 1 && line[b] == '.' {

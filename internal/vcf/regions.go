@@ -80,7 +80,7 @@ func parseDecimal(s string) (int64, int) {
 	start := i
 	var n int64
 	digits := 0
-	for i < len(s) && (s[i] >= '0' && s[i] <= '9' || s[i] == ',' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' && digits > 0) {
+	for i < len(s) && (s[i] >= '0' && s[i] <= '9' || false) {
 		if s[i] != ',' {
 			n = n*10 + int64(s[i]-'0')
 			digits++

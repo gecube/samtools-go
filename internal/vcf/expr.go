@@ -249,6 +249,9 @@ func (p *parser) field(name string) (node, error) {
 	case "GT", "FMT/GT", "FORMAT/GT":
 		f.kind = "GT"
 		f.id = p.h.ID("GT")
+		if f.id < 0 || p.h.IDInfo(f.id, HlFmt) == infoUndef {
+			return nil, fmt.Errorf("[filter.c:%d %s] Error: the tag \"FORMAT/GT\" is not defined in the VCF header", 2879, "filters_init1")
+		}
 		return f, nil
 	}
 	tag := base
@@ -272,6 +275,10 @@ func (p *parser) field(name string) (node, error) {
 	hl := HlInfo
 	if kind == "FMT" {
 		hl = HlFmt
+	}
+	if (kind == "" || id < 0 || p.h.IDInfo(id, hl) == infoUndef) && (up == "AF" || up == "AC" || up == "AN" || up == "MAF" || up == "MAC") {
+		f.kind = "CALC_" + up
+		return f, nil
 	}
 	if kind == "" || id < 0 || p.h.IDInfo(id, hl) == infoUndef {
 		return nil, fmt.Errorf("No such tag in the header: %s", tag)
@@ -769,6 +776,45 @@ func (fl *Filter) fieldValue(f *field, r *Record) value {
 			v.sstrs = append(v.sstrs, []string{g})
 		}
 		return v
+	case "CALC_AF", "CALC_AC", "CALC_AN", "CALC_MAF", "CALC_MAC":
+		ac := calcAC(h, r)
+		var an float64
+		for _, v := range ac {
+			an += float64(v)
+		}
+		var out []float64
+		switch f.kind {
+		case "CALC_AN":
+			return value{nums: []float64{an}}
+		case "CALC_AC":
+			for _, v := range ac[1:] {
+				out = append(out, float64(v))
+			}
+		case "CALC_AF":
+			for _, v := range ac[1:] {
+				if an == 0 {
+					out = append(out, nan())
+				} else {
+					out = append(out, float64(v)/an)
+				}
+			}
+		case "CALC_MAC", "CALC_MAF":
+			for _, v := range ac[1:] {
+				x := float64(v)
+				if an-x < x {
+					x = an - x
+				}
+				if f.kind == "CALC_MAF" {
+					if an == 0 {
+						x = nan()
+					} else {
+						x /= an
+					}
+				}
+				out = append(out, x)
+			}
+		}
+		return value{nums: out}
 	case "FLAG":
 		if r.FindInfo(f.id) != nil {
 			return value{nums: []float64{1}}
@@ -967,4 +1013,28 @@ func alleleType(ref, alt string) int {
 		return VarMNP
 	}
 	return VarOther
+}
+
+// calcAC counts alleles in GT (bcf_calc_ac with BCF_UN_FMT).
+func calcAC(h *Header, r *Record) []int64 {
+	ac := make([]int64, r.NAllele)
+	gt := r.FindFmt(h.ID("GT"))
+	if gt == nil {
+		return ac
+	}
+	for s := 0; s < r.NSample; s++ {
+		for k := 0; k < gt.N; k++ {
+			v := GetInt(gt.Type, gt.Data, s*gt.N+k)
+			if v == Int32VecEnd {
+				break
+			}
+			if v == Int32Missing || v>>1 == 0 {
+				continue
+			}
+			if a := int(v>>1) - 1; a >= 0 && a < len(ac) {
+				ac[a]++
+			}
+		}
+	}
+	return ac
 }

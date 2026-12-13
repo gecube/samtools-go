@@ -211,6 +211,18 @@ func openSource(fn, regions string, regIsFile bool, targets string, tgtIsFile bo
 		return nil, fmt.Errorf("Failed to read from %s: %v", fnName(fn), err)
 	}
 	s := &source{r: r, curRid: -1}
+	if r.Comp == vcf.BGZF && !r.IsBCF {
+		// The synced reader adds the index's sequence names missing from the header.
+		if ip, err := vcf.FindIndex(fn, false); err == nil {
+			if L, err := vcf.LoadIndex(ip); err == nil {
+				for _, n := range vcf.TbxNames(L.Meta) {
+					if r.Header.Rid(n) < 0 {
+						r.Header.Append("##contig=<ID=" + n + ">")
+					}
+				}
+			}
+		}
+	}
 	if regions != "" {
 		if r.Comp != vcf.BGZF {
 			return nil, fmt.Errorf("Failed to read from %s: not compressed with bgzip", fnName(fn))
@@ -361,10 +373,26 @@ func subsetFmt(rec *vcf.Record, imap []int) {
 	rec.Repack()
 }
 
-func readErr(fn string, err error) int {
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: VCF parse error\n")
-		return 1
+// finish reports the reader's state at the end as bcftools does: view returns
+// the synced reader's errnum (vcf_parse_error 8, bcf_read_error 9, no_eof 6),
+// the other commands call error() (255).
+func (s *source) finish(isView bool) int {
+	code := 0
+	msg := ""
+	switch {
+	case s.err != nil && s.r.ReadErr:
+		code, msg = 9, "BCF read error"
+	case s.err != nil:
+		code, msg = 8, "VCF parse error"
+	case s.r.NoEOF:
+		code, msg = 6, "no BGZF EOF marker; file may be truncated"
 	}
-	return 0
+	if code == 0 {
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
+	if isView {
+		return code
+	}
+	return 255
 }

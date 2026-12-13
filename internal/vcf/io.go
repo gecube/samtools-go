@@ -30,6 +30,9 @@ type Reader struct {
 	IsBCF  bool
 	Header *Header
 	Empty  bool
+	NoEOF  bool
+	// ReadErr is set when the input is damaged (BGZF/BCF read error), as opposed to a VCF parse error.
+	ReadErr bool
 
 	f  *os.File
 	bg *hts.BGZFReader
@@ -101,11 +104,18 @@ func Open(name string) (*Reader, error) {
 		}
 		return r, err
 	}
+	if r.Comp == BGZF && r.f != nil && !hasEOF(r.f) {
+		r.NoEOF = true
+		Warnf("[W::bcf_sr_add_hreader] No BGZF EOF marker; file '%s' may be truncated", name)
+	}
 	if len(peek) >= 3 && string(peek[:3]) == "BCF" {
 		r.IsBCF = true
 		err := r.readBCFHeader()
 		r.hdrEnd = r.lastEnd
 		return r, err
+	}
+	if p16, _ := r.peek(16); string(p16) != "##fileformat=VCF" {
+		return r, ErrFormat
 	}
 	err = r.readVCFHeader()
 	r.hdrEnd = r.lastEnd
@@ -240,6 +250,18 @@ func (r *Reader) readLine() ([]byte, error) {
 	}
 }
 
+func hasEOF(f *os.File) bool {
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() < 28 {
+		return st != nil && st.Size() >= 28
+	}
+	var b [28]byte
+	if _, err := f.ReadAt(b[:], st.Size()-28); err != nil {
+		return false
+	}
+	return string(b[:]) == "\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00\x42\x43\x02\x00\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+}
+
 func trimCR(b []byte) []byte {
 	if len(b) > 0 && b[len(b)-1] == '\r' {
 		return b[:len(b)-1]
@@ -348,7 +370,11 @@ func (r *Reader) readBCFHeader() error {
 // Read reads the next record; false at EOF.
 func (r *Reader) Read(rec *Record) (bool, error) {
 	if r.IsBCF {
-		return r.readBCF(rec)
+		ok, err := r.readBCF(rec)
+		if err != nil {
+			r.ReadErr = true
+		}
+		return ok, err
 	}
 	var line []byte
 	if r.line != nil {
@@ -356,6 +382,7 @@ func (r *Reader) Read(rec *Record) (bool, error) {
 	} else {
 		var err error
 		if line, err = r.readLine(); err != nil {
+			r.ReadErr = true
 			return false, err
 		}
 		if line == nil {
@@ -511,10 +538,22 @@ func (w *Writer) WriteHeader(h *Header) error {
 
 // Write writes one record.
 func (w *Writer) Write(r *Record) error {
+	if w.IsBCF && r.Errcode&^errLimits != 0 {
+		Errorf("[E::bcf_write] Unchecked error (%d) at %s:%d", r.Errcode, w.hdr.Ctgs[r.Rid], r.Pos+1)
+		return fmt.Errorf("unchecked error")
+	}
+	if w.IsBCF && r.NSample != w.hdr.NSamples() {
+		Errorf("[E::bcf_write] Broken VCF record, the number of columns at %s:%d does not match the number of samples (%d vs %d)", w.hdr.Ctgs[r.Rid], r.Pos+1, r.NSample, w.hdr.NSamples())
+		return fmt.Errorf("broken record")
+	}
 	if w.IsBCF {
 		w.buf = r.AppendBCF(w.buf[:0])
 		_, err := w.out.Write(w.buf)
 		return err
+	}
+	if r.NSample != w.hdr.NSamples() {
+		Errorf("[E::bcf_write] Broken VCF record, the number of columns at %s:%d does not match the number of samples (%d vs %d)", w.hdr.Ctgs[r.Rid], r.Pos+1, r.NSample, w.hdr.NSamples())
+		return fmt.Errorf("broken record")
 	}
 	var err error
 	w.buf, err = w.hdr.FormatLine(w.buf[:0], r)

@@ -165,11 +165,8 @@ func mainQuery(args []string) int {
 		buf = formatQuery(buf[:0], h, &rec, elems, imap, spass)
 		bw.Write(buf)
 	}
-	if src.err != nil {
-		bw.Flush()
-		return fail("Error: VCF parse error\n")
-	}
-	return 0
+	bw.Flush()
+	return src.finish(false)
 }
 
 func unescape(s string) string {
@@ -234,6 +231,12 @@ func parseQueryFormat(h *vcf.Header, f string) ([]fmtElem, error) {
 				hl := vcf.HlInfo
 				if isFmt {
 					hl = vcf.HlFmt
+				}
+				if (id < 0 || h.IDInfo(id, hl) == 15) && isFmt && h.NSamples() == 0 {
+					e.kind = "UNDEF"
+					out = append(out, e)
+					i = j - 1
+					continue
 				}
 				if id < 0 || h.IDInfo(id, hl) == 15 {
 					return nil, fmt.Errorf("Error: no such tag defined in the VCF header: %s%s", map[bool]string{true: "FORMAT/", false: "INFO/"}[isFmt], tag)
@@ -333,6 +336,8 @@ func fmtElemOut(b []byte, h *vcf.Header, r *vcf.Record, e fmtElem, s int) []byte
 	switch e.kind {
 	case "":
 		return append(b, e.lit...)
+	case "UNDEF":
+		return append(b, '.')
 	case "CHROM":
 		return append(b, h.Ctgs[r.Rid]...)
 	case "POS":
