@@ -42,7 +42,7 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Build
-        run: go build -o bin/samtools ./cmd/samtools
+        run: go build -o bin/samtools ./cmd/samtools && go build -o bin/bcftools ./cmd/bcftools
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -88,7 +88,7 @@ jobs:
           cache-dependency-path: samtools-go/go.sum
       - name: Build
         working-directory: samtools-go
-        run: time go build -o bin/samtools ./cmd/samtools
+        run: time go build -o bin/samtools ./cmd/samtools && go build -o bin/bcftools ./cmd/bcftools
       - name: Harness
         working-directory: hts-conformance
         run: |
