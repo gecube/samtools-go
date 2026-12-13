@@ -221,6 +221,9 @@ func parseQueryFormat(h *vcf.Header, f string) ([]fmtElem, error) {
 				e.kind = name
 			case "GT":
 				e.kind, e.tag, e.id, e.isFmt = "TAG", "GT", h.ID("GT"), true
+				if e.id < 0 || h.IDInfo(e.id, vcf.HlFmt) == 15 {
+					e.kind = "UNDEF" // process_gt: an error at the first sample
+				}
 			default:
 				tag := name
 				isFmt := inSmpl
@@ -233,6 +236,10 @@ func parseQueryFormat(h *vcf.Header, f string) ([]fmtElem, error) {
 					tag, isFmt = name[7:], true
 				}
 				id := h.ID(tag)
+				explicit := strings.Contains(name, "/")
+				if isFmt && !explicit && id >= 0 && h.IDInfo(id, vcf.HlFmt) == 15 && h.IDInfo(id, vcf.HlInfo) != 15 {
+					isFmt = false // an INFO tag inside [ ] prints the site's value for each sample
+				}
 				hl := vcf.HlInfo
 				if isFmt {
 					hl = vcf.HlFmt
@@ -265,7 +272,7 @@ func queryHeader(h *vcf.Header, elems []fmtElem, imap []int) []byte {
 	col := 1
 	name := func(e fmtElem) string {
 		switch e.kind {
-		case "TAG":
+		case "TAG", "UNDEF":
 			if e.isFmt {
 				return e.tag
 			}
