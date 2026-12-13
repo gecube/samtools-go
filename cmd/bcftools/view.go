@@ -140,6 +140,9 @@ func mainView(args []string) int {
 		if len(keep) > 0 {
 			outH, imap = subsetHeader(h, keep)
 			subset = true
+		} else {
+			fmt.Fprintf(os.Stderr, "Warn: subsetting has removed all samples\n")
+			dropGT = true
 		}
 	}
 	if dropGT {
@@ -217,6 +220,10 @@ func mainView(args []string) int {
 		updateAC := calcAC
 		if calcAC {
 			ac = calcACs(h, &rec, true, true)
+		}
+		if subset && rec.Errcode&3 != 0 { // BCF_ERR_CTG_UNDEF|BCF_ERR_TAG_UNDEF
+			w.Close()
+			return fail("Undefined tags in the header, cannot proceed in the sample subset mode.\n")
 		}
 		if subset {
 			subsetFmt(&rec, imap)
