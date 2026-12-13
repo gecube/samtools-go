@@ -210,19 +210,7 @@ func openSource(fn, regions string, regIsFile bool, targets string, tgtIsFile bo
 		}
 		return nil, fmt.Errorf("Failed to read from %s: %v", fnName(fn), err)
 	}
-	s := &source{r: r, curRid: -1}
-	if r.Comp == vcf.BGZF && !r.IsBCF {
-		// The synced reader adds the index's sequence names missing from the header.
-		if ip, err := vcf.FindIndex(fn, false); err == nil {
-			if L, err := vcf.LoadIndex(ip); err == nil {
-				for _, n := range vcf.TbxNames(L.Meta) {
-					if r.Header.Rid(n) < 0 {
-						r.Header.Append("##contig=<ID=" + n + ">")
-					}
-				}
-			}
-		}
-	}
+	s := &source{r: r, curRid: -1} // vcf.Open has added the index's missing contigs (vcf_hdr_read)
 	if regions != "" {
 		if r.Comp != vcf.BGZF {
 			return nil, fmt.Errorf("Failed to read from %s: not compressed with bgzip", fnName(fn))

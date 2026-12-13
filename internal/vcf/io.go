@@ -119,7 +119,29 @@ func Open(name string) (*Reader, error) {
 	}
 	err = r.readVCFHeader()
 	r.hdrEnd = r.lastEnd
+	if err == nil && name != "-" {
+		r.addIndexContigs(name)
+	}
 	return r, err
+}
+
+// addIndexContigs adds the index's sequence names that the header lacks, as vcf_hdr_read does for every text VCF
+// it opens by name ("check tabix index, are all contigs listed in the header? add the missing ones"): sort, concat
+// and filter see them too, not only the synced reader.
+func (r *Reader) addIndexContigs(name string) {
+	ip, err := FindIndex(name, false)
+	if err != nil {
+		return
+	}
+	L, err := LoadIndex(ip)
+	if err != nil {
+		return
+	}
+	for _, n := range TbxNames(L.Meta) {
+		if r.Header.Rid(n) < 0 {
+			r.Header.Append("##contig=<ID=" + n + ">")
+		}
+	}
 }
 
 // HeaderEnd is the virtual offset just after the header.
