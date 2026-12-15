@@ -20,8 +20,15 @@ type Header struct {
 	hrecs *hrecs
 }
 
+// LogLevel is htslib's hts_verbose: warnings print at 3 (the default) and
+// above; quickcheck sets 0.
+var LogLevel = 3
+
 // Warn prints an htslib-style log line to stderr.
 func Warn(format string, a ...any) {
+	if LogLevel < 3 {
+		return
+	}
 	fmt.Fprintf(os.Stderr, "[W::"+format+"\n", a...)
 }
 
@@ -38,11 +45,18 @@ func (in *Input) ReadHeader() (*Header, error) {
 	if in.Format != FormatBAM {
 		return nil, errors.New("unsupported format")
 	}
+	// bgzf_check_EOF; where it cannot look (a pipe), bgzf_read_block reports
+	// a missing EOF block at the end of the data instead.
+	missing := false
 	if in.seekable || in.Name == "-" {
 		switch in.CheckEOF() {
 		case 0:
+			missing = true
 			Warn("bam_hdr_read] EOF marker is absent. The input is probably truncated")
 		}
+	}
+	if in.start() == nil {
+		in.bg.checkEnd, in.bg.noEOFBlock = true, missing
 	}
 	var b4 [4]byte
 	if n, err := in.Read(b4[:]); n != 4 || err != nil || string(b4[:]) != "BAM\x01" {

@@ -273,6 +273,12 @@ func mainQuickcheck(args []string) int {
 		fmt.Fprint(os.Stdout, "Usage: samtools quickcheck [options] <input> [...]\n")
 		return 1
 	}
+	// hts_verbose = 0 (3 from -vvvv): no htslib warnings, the missing EOF
+	// block's among them.
+	hts.LogLevel = 0
+	if verbose >= 4 {
+		hts.LogLevel = 3
+	}
 	const (
 		qcFailOpen    = 2
 		qcNotSequence = 4

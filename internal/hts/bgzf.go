@@ -156,6 +156,11 @@ type BGZFReader struct {
 	ateof  bool
 	inflat *inflater // workers == 0
 
+	// bgzf_read_block's report of a missing EOF block at the end of the data,
+	// for BAM (ReadHeader sets checkEnd): lastEmpty is fp->last_block_eof,
+	// noEOFBlock fp->no_eof_block (bgzf_check_EOF found none, or reported).
+	checkEnd, lastEmpty, noEOFBlock bool
+
 	// sequential reading state: br reads raw blocks starting at rbase.
 	br    *bufio.Reader
 	rbase int64
@@ -304,12 +309,17 @@ func (z *BGZFReader) nextBlock() bool {
 		}
 		if b.eof {
 			z.ateof = true
+			if z.checkEnd && !z.lastEmpty && !z.noEOFBlock {
+				z.noEOFBlock = true
+				Warn("bgzf_read_block] EOF marker is absent. The input may be truncated")
+			}
 			return false
 		}
 		if b.err != nil {
 			z.err = b.err
 			return false
 		}
+		z.lastEmpty = len(b.data) == 0
 		if len(b.data) == 0 {
 			// Empty block: keep going. htslib's block_address only moves to a
 			// block with data, so at the end bgzf_tell stays at the end of the
